@@ -5879,7 +5879,6 @@ impl NotesPage {
                         .child(crate::ui::window_button(
                             "notes-up-dir",
                             "icons/icon-arrow-up.svg",
-                            theme::raised().into(),
                             "Up to all repositories' notes",
                             SHOW_TOOLTIPS,
                             cx.listener(|this, _, _, cx| {
@@ -6031,7 +6030,6 @@ impl NotesPage {
                         row.child(crate::ui::window_button(
                             "notes-back",
                             "icons/icon-arrow-left.svg",
-                            theme::raised().into(),
                             "Back",
                             SHOW_TOOLTIPS,
                             cx.listener(|this, _, window, cx| this.go_history(-1, window, cx)),
@@ -6039,7 +6037,6 @@ impl NotesPage {
                         .child(crate::ui::window_button(
                             "notes-forward",
                             "icons/icon-arrow-right.svg",
-                            theme::raised().into(),
                             "Forward",
                             SHOW_TOOLTIPS,
                             cx.listener(|this, _, window, cx| this.go_history(1, window, cx)),
@@ -6051,7 +6048,6 @@ impl NotesPage {
                             } else {
                                 "icons/icon-panel-right-off.svg"
                             },
-                            theme::raised().into(),
                             "Outline and links",
                             SHOW_TOOLTIPS,
                             cx.listener(|this, _, _, cx| this.toggle_context_panel(cx)),
@@ -6059,7 +6055,6 @@ impl NotesPage {
                         .child(crate::ui::window_button(
                             "notes-refresh",
                             "icons/icon-refresh.svg",
-                            theme::raised().into(),
                             "Refresh notes from disk",
                             SHOW_TOOLTIPS,
                             cx.listener(|this, _, window, cx| this.refresh_from_disk(window, cx)),
@@ -6071,7 +6066,6 @@ impl NotesPage {
                             } else {
                                 "icons/icon-panel-left-off.svg"
                             },
-                            theme::raised().into(),
                             if self.list_visible {
                                 "Hide list"
                             } else {
@@ -6127,17 +6121,16 @@ impl NotesPage {
                     .child(crate::ui::window_button(
                         "notes-minimize",
                         "icons/icon-window-minimize.svg",
-                        theme::raised().into(),
                         "Minimize",
                         SHOW_TOOLTIPS,
                         |_, window, _| window.minimize_window(),
                     ))
                     .when(zoom_available, |bar| {
-                        bar.child(crate::ui::window_button_glyph(
+                        bar.child(shell::window_button(
                             "notes-zoom",
-                            theme::raised().into(),
                             shell::zoom_label(maximized),
                             SHOW_TOOLTIPS,
+                            shell::zoom_glyph(maximized, theme::text_muted()),
                             cx.listener(|_, _, window, cx| {
                                 window.zoom_window();
                                 // the compositor toggles asynchronously —
@@ -6145,15 +6138,17 @@ impl NotesPage {
                                 // glyph keeps up
                                 cx.notify();
                             }),
-                            shell::zoom_glyph(maximized, theme::text_muted()),
                         ))
                     })
-                    .child(crate::ui::window_button(
+                    .child(shell::window_close_button(
                         "notes-close",
-                        "icons/icon-window-close.svg",
-                        theme::tint(theme::DANGER),
-                        "Close",
                         SHOW_TOOLTIPS,
+                        icon(
+                            "icons/icon-window-close.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         // the buffers land on disk before the window goes —
                         // closing is a save point, not a data-loss risk
                         cx.listener(|this, _, window, cx| {
