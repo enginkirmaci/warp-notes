@@ -6,9 +6,7 @@
 pub use warpui_kit_core::fonts::*;
 // the fixed semantic colors stay constants (they never follow the palette),
 // and the accent preset system rides along
-pub use warpui_kit_core::palette::{
-    AccentColors, BEHIND, CHANGES, DANGER, SCRIM, current_ramp, tint,
-};
+pub use warpui_kit_core::palette::{AccentColors, CHANGES, DANGER, SCRIM, current_ramp, tint};
 // the module itself names `palette::…` when it maps the kit theme
 use warpui_kit_core::palette;
 pub use warpui_kit_core::shell::scaled;
@@ -26,6 +24,13 @@ pub const NOTE_PATH_MAX_W: f32 = 260.;
 
 /// The tree's row-action menu.
 pub const MENU_WIDTH: f32 = 224.;
+
+/// The mark that opens an empty editor pane — the "No note open" state. At 28
+/// it reads as the pane's illustration rather than as a label glyph, which is
+/// why it is bigger than any icon step. It is a named layout constant, not
+/// `icon_large() + 8.`: arithmetic on a ladder step drifts with the text
+/// factor, and a constant keeps the one deliberate size out of the steps.
+pub const EMPTY_MARK_ICON: f32 = 28.;
 
 /// The rename/move/new-folder prompt card.
 pub const PROMPT_WIDTH: f32 = 420.;

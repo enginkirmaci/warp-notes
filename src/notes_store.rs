@@ -12,6 +12,11 @@ use std::sync::Arc;
 
 const SEARCH_FILE_CAP: usize = 2000;
 
+/// The kit's content cap: a note over this is never read for a match. Mirrored
+/// here so the app can say when the cap hid a note — the kit owns the search,
+/// but its budget is silent, and a silent cap reads as "no more matches".
+const SEARCH_CONTENT_CAP_BYTES: u64 = 2 * 1024 * 1024;
+
 // the shared read/search layer, kept reachable under this module's names
 pub use warpui_kit_platform::notes::{
     NotesSearchHit, repo_notes_root, sanitize_entry_name, search_capped,
@@ -163,7 +168,20 @@ pub fn create_note(repo_notes_root: &Path, parent: &Path, name: &str) -> anyhow:
     ensure_under_root(repo_notes_root, parent)?;
     std::fs::create_dir_all(parent)?;
     let path = parent.join(&file_name);
-    std::fs::File::create_new(&path)?;
+    // A collision is reported in the same voice as create_folder's, naming
+    // the name that will actually land: sanitizing turns "New/Note" into
+    // "New-Note.md", so "File exists (os error 17)" names nothing the user
+    // typed. The check is a probe, not a claim — `create_new` below still
+    // decides, and keeps two windows creating the same note honest.
+    if path.exists() {
+        return Err(anyhow::anyhow!("'{file_name}' already exists."));
+    }
+    if let Err(err) = std::fs::File::create_new(&path) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(anyhow::anyhow!("'{file_name}' already exists."));
+        }
+        return Err(err.into());
+    }
     Ok(path)
 }
 
@@ -350,6 +368,67 @@ pub fn search(repo_notes_root: &Path, term: &str) -> Vec<NotesSearchHit> {
     search_capped(repo_notes_root, term, SEARCH_FILE_CAP)
 }
 
+/// A search's hits and whether a cap cut the answer short: the results head
+/// states a capped answer instead of letting it read as the whole store.
+#[derive(Clone, Debug, Default)]
+pub struct SearchReport {
+    pub hits: Vec<NotesSearchHit>,
+    /// The 2000-file budget was spent with note files still unvisited.
+    pub capped: bool,
+}
+
+/// [`search`] with the caps' verdict. The hits are the kit's own search; the
+/// verdict is a metadata-only re-walk that mirrors its budget — `read_dir`
+/// and `stat`, never a file read — so the two cannot disagree about what was
+/// scanned.
+pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
+    let hits = search(repo_notes_root, term);
+    let mut capped = false;
+    if repo_notes_root.is_dir() && !term.trim().is_empty() {
+        let term = term.trim().to_lowercase();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(repo_notes_root.to_path_buf());
+        let mut visited = 0usize;
+        'walk: while let Some(current) = queue.pop_front() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {
+                        // every walker skips dot directories; the store's own
+                        // hidden folder carries the Trash, not notes
+                        if !name.starts_with('.') {
+                            queue.push_back(entry.path());
+                        }
+                    }
+                    Ok(_) if name.to_lowercase().ends_with(".md") => {
+                        if visited >= SEARCH_FILE_CAP {
+                            capped = true;
+                            break 'walk;
+                        }
+                        visited += 1;
+                        // the kit reads a note's content only when its name
+                        // does not already match, and skips it when it is over
+                        // the cap; a name match is still reported
+                        let name_matches = name.to_lowercase().contains(&term);
+                        if !name_matches
+                            && entry
+                                .metadata()
+                                .is_ok_and(|meta| meta.len() > SEARCH_CONTENT_CAP_BYTES)
+                        {
+                            capped = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    SearchReport { hits, capped }
+}
+
 /// canonicalize() fails for the not-yet-created parent chains create_note /
 /// create_folder validate, and on Windows it returns `\\?\`-prefixed verbatim
 /// paths — normalize both sides to plain paths and compare components
@@ -517,6 +596,71 @@ mod tests {
         assert!(insert_image_asset(&folder, "", b"").is_err());
         assert_eq!(std::fs::read_dir(folder.join("assets")).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The kit's search caps at 2000 files and 2 MB a note; the report says
+    /// when either hid something, because a silent cap reads as "no more".
+    #[test]
+    fn the_search_report_marks_a_capped_answer() {
+        let root = scratch("warp-notes-search-cap");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plain.md"), "nothing here\n").unwrap();
+        std::fs::write(root.join("match.md"), "a needle here\n").unwrap();
+
+        let fitted = search_report(&root, "needle");
+        assert_eq!(fitted.hits.len(), 1);
+        assert!(!fitted.capped, "two notes fit the budget");
+
+        // a note over the content cap is never read for a match; the head
+        // must know the answer is partial
+        let big = root.join("huge.md");
+        let mut body = String::from("needle\n");
+        body.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&big, body).unwrap();
+        let report = search_report(&root, "needle");
+        assert!(
+            report.hits.iter().all(|hit| hit.path != big),
+            "the oversized note is not matched"
+        );
+        assert!(report.capped, "the content cap is reported");
+
+        // a name match on an oversized note is a hit, and not a cap: the kit
+        // never reads that file, so nothing was hidden by its size
+        let named = search_report(&root, "huge");
+        assert_eq!(named.hits.len(), 1);
+        assert!(!named.capped, "a note matched by name is not a size cap");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sanitized-name collision names the name that will land, not
+    /// "File exists (os error 17)": the two halves must agree, so the
+    /// sanitizer's rewrite is in the sentence the user reads.
+    #[test]
+    fn create_note_names_the_sanitized_collision() {
+        let root = scratch("warp-notes-collide");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let created = create_note(&root, &root, "New/Note").unwrap();
+        assert_eq!(created, root.join("New-Note.md"));
+
+        // the same typed name sanitizes to the same file: the error quotes
+        // the landed name, and never the raw OS error the old path leaked
+        let err = create_note(&root, &root, "New/Note")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "'New-Note.md' already exists.");
+        assert!(!err.contains("os error"), "{err}");
+
+        // a caller that already sanitized is just as clear
+        let err = create_note(&root, &root, "New-Note.md")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "'New-Note.md' already exists.");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

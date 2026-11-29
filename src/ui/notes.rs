@@ -40,6 +40,15 @@ const SPLITTER_WIDTH: f32 = 4.;
 /// power cord loses at most the last second.
 const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often the store is re-walked for edits made outside this window. A
+/// poll, not a filesystem watch: the app has no watcher crate, and a notes
+/// store changes on human time. Two seconds is under the time it takes to
+/// alt-tab to an editor, save and look back. The poll is cheap because the
+/// walk is the only I/O and an unchanged tree installs nothing (see
+/// `same_tree`), so it neither repaints nor fights the autosave (it stands
+/// down while a save is pending).
+const DISK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The rail's sections.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Section {
@@ -134,6 +143,19 @@ const SEARCH_POPUP_ROWS: usize = 8;
 /// The full results view is a list, but a 2000-hit store must not lay out
 /// every row at once.
 const SEARCH_RESULTS_ROWS: usize = 200;
+
+/// The backlinks scan's cap. A note linked from thousands of notes is a hub,
+/// not a page a list can show; the panel says so rather than clipping silently.
+const BACKLINK_CAP: usize = 200;
+
+/// The full results head's word when a search cap cut the answer short: one
+/// short line, because a capped result that says nothing reads as "this is
+/// the whole store".
+const CAPPED_SEARCH_LINE: &str = "Search capped: some notes were not read.";
+
+/// The popup head's shorter form: the popup is one line wide, and its head
+/// already carries the hit count.
+const CAPPED_SEARCH_WORD: &str = "some notes not read";
 
 const SHOW_TOOLTIPS: bool = true;
 
@@ -431,6 +453,10 @@ pub struct NotesPage {
     search_field_box: Rc<Cell<Option<(f32, f32)>>>,
     search: Entity<InputState>,
     search_hits: Vec<notes_core::NotesSearchHit>,
+    /// Whether a cap (the 2000-file budget or the 2 MB-per-note content cap)
+    /// cut the last search short, so the results head states it instead of
+    /// implying the whole store was read.
+    search_capped: bool,
     /// The search popup's keyboard selection.
     search_selected: usize,
     /// Search every note in the store, or only the pinned repo's tree.
@@ -442,6 +468,9 @@ pub struct NotesPage {
     context_tab: ContextTab,
     outline_cache: Option<(u64, Vec<Heading>)>,
     backlinks: Vec<Backlink>,
+    /// The backlinks scan stopped at its cap: the panel prints the count it
+    /// could not show instead of clipping the list silently.
+    backlinks_capped: bool,
     backlinks_for: Option<String>,
     backlinks_generation: u32,
     backlinks_building: bool,
@@ -742,6 +771,7 @@ impl NotesPage {
             search_field_box: Rc::new(Cell::new(None)),
             search,
             search_hits: Vec::new(),
+            search_capped: false,
             search_selected: 0,
             search_all_notes: true,
             search_results_open: false,
@@ -749,6 +779,7 @@ impl NotesPage {
             context_tab: ContextTab::Outline,
             outline_cache: None,
             backlinks: Vec::new(),
+            backlinks_capped: false,
             backlinks_for: None,
             backlinks_generation: 0,
             backlinks_building: false,
@@ -852,6 +883,23 @@ impl NotesPage {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.refresh_from_disk(window, cx);
+            }
+        })
+        .detach();
+        // ...and so does a window that never goes away: an editor beside it
+        // writes a note and the row appears within one poll, without the user
+        // alt-tabbing out and back. The loop takes the window because the
+        // reconcile reloads the live editor; `update_in` fails once the window
+        // is gone, which is what ends the loop.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DISK_POLL).await;
+                if this
+                    .update_in(cx, |this, window, cx| this.poll_disk(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -972,6 +1020,54 @@ impl NotesPage {
     /// walked tree lands on a later frame, and the reconcile of the open note
     /// runs against the tree already in hand.
     pub(crate) fn refresh_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_from_disk_inner(window, cx, false);
+    }
+
+    /// The poll's entry: the same reconcile as activation and the refresh
+    /// button, but quiet — a store that did not change must not repaint, and
+    /// a note that did not change must not re-read. A file another program
+    /// writes appears within one poll interval without the user leaving and
+    /// coming back to the window.
+    ///
+    /// A dirty buffer still becomes a conflict here: the external write is
+    /// real whether the user saw it, and the alternative is autosave
+    /// overwriting it a second later.
+    fn poll_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the file dialog (or any modal card) is not a moment to swap the
+        // tree under the pointer
+        if self.prompt.is_some()
+            || self.palette_open
+            || self.trash_open
+            || self.shortcut_open
+            || self.search_results_open
+        {
+            return;
+        }
+        // a save this debounce still owes the disk must land first, or the
+        // poll reads our own pending write as someone else's edit
+        if self.save_pending(cx) {
+            return;
+        }
+        self.refresh_from_disk_inner(window, cx, true);
+    }
+
+    /// Whether the autosave debounce still owes the disk a write: the buffer
+    /// differs from what was last read or written, so the idle second has not
+    /// run yet. Reconcile must wait for that write — reading our own pending
+    /// edit back as someone else's would raise a conflict over a keystroke.
+    fn save_pending(&self, cx: &Context<Self>) -> bool {
+        if self.conflict || self.open_note.is_none() {
+            return false;
+        }
+        self.editor.read(cx).value().as_ref() != self.saved_text.as_str()
+    }
+
+    fn refresh_from_disk_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        quiet: bool,
+    ) {
         let Some(root) = self.notes_root() else {
             return;
         };
@@ -988,28 +1084,37 @@ impl NotesPage {
                     // the scope can have moved while the walk ran; a tree
                     // walked for another root is not installed
                     let scoped = this.notes_root().as_ref() == Some(&root);
-                    if scoped {
+                    // a quiet poll installs only a tree that actually moved:
+                    // the walked names, folders and stamps are what the rows
+                    // draw, so an unchanged store must not repaint
+                    if scoped && (!quiet || !same_tree(&this.tree, &tree)) {
                         this.adopt_tree(root, tree);
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             });
         })
         .detach();
 
         let Some(path) = self.open_note.clone() else {
-            self.set_note_window_title(window);
-            cx.notify();
+            if !quiet {
+                self.set_note_window_title(window);
+                cx.notify();
+            }
             return;
         };
         let disk = notes_core::note_meta(&path);
         let clean = !self.conflict
             && !self.conflicts.contains(&path)
             && self.editor.read(cx).value().as_ref() == self.saved_text.as_str();
+        // what a quiet poll is allowed to repaint for
+        let mut reloaded = false;
+        let mut became_conflict = false;
         match (disk, self.saved_meta) {
             (None, _) => {
                 if !self.conflict {
                     self.conflict = true;
+                    became_conflict = true;
                     self.conflicts.insert(path.clone());
                     self.notice(
                         cx,
@@ -1029,6 +1134,7 @@ impl NotesPage {
                             self.conflict = false;
                             self.editor
                                 .update(cx, |state, cx| state.set_value(text, window, cx));
+                            reloaded = true;
                             self.notice(cx, NoticeKind::Info, "note reloaded from disk");
                         }
                         Err(err) => self.notice(
@@ -1039,6 +1145,7 @@ impl NotesPage {
                     }
                 } else if !self.conflict {
                     self.conflict = true;
+                    became_conflict = true;
                     self.conflicts.insert(path.clone());
                     self.notice(
                         cx,
@@ -1053,8 +1160,12 @@ impl NotesPage {
             _ => {}
         }
         self.sync_active_tab();
-        self.set_note_window_title(window);
-        cx.notify();
+        // a quiet poll repaints only on a real change: the tree moved, the
+        // open note reloaded, or a conflict started
+        if !quiet || reloaded || became_conflict {
+            self.set_note_window_title(window);
+            cx.notify();
+        }
     }
 
     fn set_note_window_title(&self, window: &mut Window) {
@@ -1566,6 +1677,7 @@ impl NotesPage {
         self.expanded.clear();
         self.adopt_tree_empty();
         self.search_hits.clear();
+        self.search_capped = false;
         self.search
             .update(cx, |field, cx| field.set_value(String::new(), window, cx));
         self.search_results_open = false;
@@ -1604,6 +1716,7 @@ impl NotesPage {
     fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.open_note.clone() else {
             self.backlinks.clear();
+            self.backlinks_capped = false;
             self.backlinks_for = None;
             self.backlinks_building = false;
             return;
@@ -1621,15 +1734,17 @@ impl NotesPage {
         self.backlinks_building = true;
         self.backlinks_for = Some(target.clone());
         self.backlinks.clear();
+        self.backlinks_capped = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let links = cx
+            let (links, capped) = cx
                 .background_executor()
                 .spawn(async move { backlinks_for(&scope, &store_root, &target, &open) })
                 .await;
             let _ = this.update(cx, |this: &mut NotesPage, cx| {
                 if this.backlinks_generation == generation {
                     this.backlinks = links;
+                    this.backlinks_capped = capped;
                     this.backlinks_building = false;
                     cx.notify();
                 }
@@ -2148,6 +2263,7 @@ impl NotesPage {
         self.search_selected = 0;
         if term.is_empty() {
             self.search_hits.clear();
+            self.search_capped = false;
             // a cleared field ends the visible search even if a walk from the
             // previous term is still in flight; its answer is superseded and
             // skipped below
@@ -2170,13 +2286,14 @@ impl NotesPage {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(180))
                 .await;
-            let hits = cx
+            let report = cx
                 .background_executor()
-                .spawn(async move { notes_core::search(&root, &term) })
+                .spawn(async move { notes_core::search_report(&root, &term) })
                 .await;
             let _ = this.update(cx, |this: &mut NotesPage, cx| {
                 if this.search_generation == generation {
-                    this.search_hits = hits;
+                    this.search_capped = report.capped;
+                    this.search_hits = report.hits;
                     this.search_selected = 0;
                     this.search_running = false;
                     cx.notify();
@@ -2887,9 +3004,23 @@ impl NotesPage {
         } else {
             self.notes_root()
         };
-        self.search_hits = root
-            .map(|root| notes_core::search(&root, &term))
+        let report = root.map(|root| notes_core::search_report(&root, &term));
+        self.search_hits = report
+            .as_ref()
+            .map(|report| report.hits.clone())
             .unwrap_or_default();
+        self.search_capped = report.is_some_and(|report| report.capped);
+        cx.notify();
+    }
+
+    /// Opens the full results view — for headless probes, which reach the
+    /// card through the Ctrl+Shift+F handler but have no field to type in.
+    #[doc(hidden)]
+    pub fn open_search_results_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.search_results_open = true;
+        self.search_selected = 0;
+        self.palette_open = false;
+        self.trash_open = false;
         cx.notify();
     }
 
@@ -3012,6 +3143,13 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn refresh_from_disk_for_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_from_disk(window, cx);
+    }
+
+    /// The identity of the installed tree — the poll probe compares it
+    /// across a poll that found nothing, so a no-op walk must not re-install.
+    #[doc(hidden)]
+    pub fn tree_identity_for_probe(&self) -> usize {
+        Arc::as_ptr(&self.tree) as usize
     }
 
     /// The note paths cached with the tree — the counts probe reads them to
@@ -3170,6 +3308,29 @@ fn collect_folder_counts(
     total
 }
 
+/// Whether two walks of the same root describe the same store. The poll
+/// installs a walked tree only when this says it moved, so an unchanged store
+/// costs a `read_dir` per interval and no repaint: the rows draw names,
+/// folders and the last-write stamp, and those are exactly what a walk can
+/// change. A file touched without changing its length is caught by the
+/// modification time, not by content — the read that matters (the open note)
+/// has its own metadata check in the reconcile.
+fn same_tree(
+    left: &[Arc<notes_core::NotesTreeItem>],
+    right: &[Arc<notes_core::NotesTreeItem>],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right).all(|(left, right)| {
+        left.name == right.name
+            && left.full_path == right.full_path
+            && left.is_folder == right.is_folder
+            && left.modified == right.modified
+            && same_tree(&left.children, &right.children)
+    })
+}
+
 /// Every path the tree holds — folders included. The pinned scope draws the
 /// notes that are still in the tree, so its row list is a membership test
 /// against this rather than a second walk.
@@ -3187,7 +3348,14 @@ fn note_word(count: usize) -> &'static str {
     if count == 1 { "note" } else { "notes" }
 }
 
-fn backlinks_for(scope: &Path, store_root: &Path, target: &str, current: &Path) -> Vec<Backlink> {
+/// Every backlink of `target`, and whether the cap hid any: the count is the
+/// full number found, not the number returned.
+fn backlinks_for(
+    scope: &Path,
+    store_root: &Path,
+    target: &str,
+    current: &Path,
+) -> (Vec<Backlink>, bool) {
     let mut paths = Vec::new();
     collect_note_paths(&notes_core::load_tree(scope), &mut paths);
     let mut seen = HashSet::new();
@@ -3220,8 +3388,9 @@ fn backlinks_for(scope: &Path, store_root: &Path, target: &str, current: &Path) 
         });
     }
     links.sort_by(|left, right| left.title.cmp(&right.title));
-    links.truncate(200);
-    links
+    let capped = links.len() > BACKLINK_CAP;
+    links.truncate(BACKLINK_CAP);
+    (links, capped)
 }
 
 fn collect_palette_items(
@@ -3521,9 +3690,10 @@ fn menu_item_danger(
     menu_button(id, label, keycap, true, on_click)
 }
 
-/// One row of a hand-drawn menu: the label on the left and, when the row
-/// answers a key, its shortcut as a right-aligned keycap. `id` also names the
-/// keycap's debug selector (`<id>-key`) so a probe can find what it draws.
+/// One row of the row/tab menus: the kit's `controls::menu_row`, so the row
+/// takes the family's 32 height, its 3 padding and its truncating label
+/// instead of an app-side copy. The row's `id` is the element selector and
+/// its keycap carries the kit's `menu-key-<keys>` tag.
 fn menu_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -3531,40 +3701,14 @@ fn menu_button(
     danger: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    let label: SharedString = label.into();
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label.clone())
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .rounded(px(6.))
-        .px_2()
-        .py_1p5()
-        .text_size(px(theme::font_body()))
-        .when(danger, |row| {
-            row.text_color(theme::DANGER)
-                .hover(|style| style.bg(theme::tint(theme::DANGER)))
-        })
-        .when(!danger, |row| {
-            row.text_color(theme::text_dim())
-                .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
-        })
-        .child(label)
-        .when_some(keycap, |row, key| {
-            row.child(
-                div()
-                    .flex_shrink_0()
-                    .debug_selector(move || format!("{id}-key"))
-                    .child(warpui_kit_core::field::kbd(key)),
-            )
-        })
-        .on_click(on_click)
-        .into_any_element()
+    warpui_kit_core::controls::menu_row(
+        id,
+        label,
+        keycap.map(SharedString::from),
+        danger,
+        theme::font_body(),
+        on_click,
+    )
 }
 
 /// The note's age for the head's right side: now, 5m, 2h, 3d.
@@ -4131,7 +4275,7 @@ impl NotesPage {
                         }))
                         .child(icon(
                             "icons/icon-close.svg",
-                            px(theme::icon_tiny() - 2.),
+                            px(theme::active_tokens().icon_nano),
                             theme::text_faint(),
                         )),
                 ),
@@ -4154,7 +4298,7 @@ impl NotesPage {
                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
                 .child(icon(
                     "icons/icon-plus.svg",
-                    px(theme::icon_small() - 2.),
+                    px(theme::icon_tiny()),
                     theme::text_muted(),
                 )),
         );
@@ -4337,7 +4481,7 @@ impl NotesPage {
                                 "backlinks-spinner",
                                 "icons/icon-spinner.svg",
                                 px(theme::icon_tiny()),
-                                theme::BEHIND,
+                                theme::accent_ink(),
                             ))
                             .child("Scanning notes…"),
                     );
@@ -4382,6 +4526,20 @@ impl NotesPage {
                                     .text_color(theme::text_faint())
                                     .child(link.relative.clone()),
                             ),
+                    );
+                }
+                // the scan caps at 200 links: say so once at the list's foot
+                if self.backlinks_capped {
+                    list = list.child(
+                        div()
+                            .id("backlinks-capped")
+                            .debug_selector(|| "backlinks-capped".into())
+                            .role(gpui::Role::Status)
+                            .px_2()
+                            .py_1()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child(format!("Showing the first {BACKLINK_CAP} links.")),
                     );
                 }
             }
@@ -4657,7 +4815,7 @@ impl NotesPage {
                     }))
                     .child(icon(
                         "icons/icon-close.svg",
-                        px(theme::icon_small() - 4.),
+                        px(theme::active_tokens().icon_nano),
                         theme::text_faint(),
                     )),
             );
@@ -5617,9 +5775,30 @@ impl NotesPage {
                     )
                     .child(
                         div()
-                            .text_size(px(theme::font_meta()))
-                            .text_color(theme::text_faint())
-                            .child(format!("{shown} of {}", hits.len())),
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(theme::font_meta()))
+                                    .text_color(theme::text_faint())
+                                    .child(format!("{shown} of {}", hits.len())),
+                            )
+                            // a capped walk is not an empty one: say so once,
+                            // in the head, instead of letting the list read as
+                            // the whole store
+                            .when(self.search_capped, |head| {
+                                head.child(
+                                    div()
+                                        .id("search-results-capped")
+                                        .debug_selector(|| "search-results-capped".into())
+                                        .role(gpui::Role::Status)
+                                        .text_size(px(theme::font_meta()))
+                                        .text_color(theme::text_muted())
+                                        .child(CAPPED_SEARCH_LINE),
+                                )
+                            }),
                     ),
             )
             .child(list)
@@ -5751,7 +5930,7 @@ impl NotesPage {
                         SharedString::from(format!("running-row-spin-{ix}")),
                         "icons/icon-spinner.svg",
                         px(theme::icon_tiny()),
-                        theme::BEHIND,
+                        theme::text_muted(),
                     ))
                     .child(
                         div()
@@ -6119,7 +6298,7 @@ impl NotesPage {
                                 .gap(px(7.))
                                 .text_size(px(theme::font_meta()))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::BEHIND)
+                                .text_color(theme::accent_ink())
                                 .whitespace_nowrap()
                                 .hover(|s| s.bg(theme::raised()))
                                 .when(SHOW_TOOLTIPS, |chip| {
@@ -6134,7 +6313,7 @@ impl NotesPage {
                                     "activity-spinner",
                                     "icons/icon-spinner.svg",
                                     px(theme::icon_tiny()),
-                                    theme::BEHIND,
+                                    theme::accent_ink(),
                                 ))
                                 .child(label),
                         )
@@ -6254,7 +6433,7 @@ impl NotesPage {
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))
                     .child(icon(
                         "icons/icon-close.svg",
-                        px(theme::icon_small() - 2.),
+                        px(theme::icon_tiny()),
                         theme::text_muted(),
                     )),
             )
@@ -6585,7 +6764,7 @@ impl NotesPage {
                                 }))
                                 .child(icon(
                                     "icons/icon-plus.svg",
-                                    px(theme::icon_small() - 1.),
+                                    px(theme::icon_small()),
                                     theme::text_muted(),
                                 )),
                         )
@@ -6604,11 +6783,15 @@ impl NotesPage {
                             .hover(|s| s.bg(theme::raised()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.expanded.clear();
+                                // the fold is part of the remembered shell:
+                                // without the save the next launch rejoined
+                                // the previous set and re-expanded everything
+                                this.remember_expanded();
                                 cx.notify();
                             }))
                             .child(icon(
                                 "icons/icon-list-bullet.svg",
-                                px(theme::icon_small() - 1.),
+                                px(theme::icon_small()),
                                 theme::text_muted(),
                             )),
                     ),
@@ -6905,7 +7088,11 @@ impl NotesPage {
                     div()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_faint())
-                        .child(format!("{} hit(s)", hits.len())),
+                        .child(if self.search_capped {
+                            format!("{} hit(s) · {CAPPED_SEARCH_WORD}", hits.len())
+                        } else {
+                            format!("{} hit(s)", hits.len())
+                        }),
                 ),
         );
         if hits.is_empty() {
@@ -7536,7 +7723,7 @@ impl NotesPage {
             })
             .child(icon(
                 "icons/icon-more.svg",
-                px(theme::icon_small() - 2.),
+                px(theme::icon_tiny()),
                 theme::text_faint(),
             ))
             .into_any_element()
@@ -7633,11 +7820,7 @@ impl NotesPage {
                     cx.listener(move |this, _, window, cx| this.apply_format(format, window, cx)),
                 );
             if let Some(path) = icon_path {
-                button = button.child(icon(
-                    path,
-                    px(theme::icon_small() - 2.),
-                    theme::text_muted(),
-                ));
+                button = button.child(icon(path, px(theme::icon_tiny()), theme::text_muted()));
             } else {
                 button = button.child(label);
             }
@@ -7810,7 +7993,7 @@ impl NotesPage {
                 .gap_2()
                 .child(icon(
                     "icons/icon-note.svg",
-                    px(theme::icon_large() + 8.),
+                    px(theme::EMPTY_MARK_ICON),
                     theme::text_faint(),
                 ))
                 .child(
@@ -7859,7 +8042,7 @@ impl NotesPage {
                             }))
                             .child(icon(
                                 "icons/icon-plus.svg",
-                                px(theme::icon_small() - 2.),
+                                px(theme::icon_tiny()),
                                 theme::text_dim(),
                             ))
                             .child("New note"),

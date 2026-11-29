@@ -1816,6 +1816,110 @@ fn refresh_sees_an_externally_created_note(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// "Collapse all" is a fold the next launch must honour: it clears the set
+/// and saves it, so a restart does not re-expand every folder.
+#[gpui::test]
+fn collapse_all_is_remembered_for_the_next_launch(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-collapse");
+    let prefs_path = home.join("settings.json");
+    // the whole store, so a folder is a row that can be expanded by hand
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: None,
+            whole_store: true,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // expand a folder by hand, then collapse everything
+    click(cx, "note-item-projects");
+    cx.run_until_parked();
+    let before: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefs_path).unwrap()).unwrap();
+    assert!(
+        !before["expanded"].as_array().unwrap().is_empty(),
+        "expanding a folder remembers it: {before}"
+    );
+    click(cx, "notes-collapse-all");
+    cx.run_until_parked();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefs_path).unwrap()).unwrap();
+    assert_eq!(
+        after["expanded"].as_array().map(Vec::len),
+        Some(0),
+        "Collapse all saves the empty fold: {after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The store is polled, not only re-read on activation: a file another
+/// program writes appears on its own, and an unchanged store costs nothing.
+#[gpui::test]
+fn the_poll_sees_an_external_write_without_an_activation(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-poll");
+    let notes = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "3 notes · 0 pinned"
+    );
+
+    // an editor beside the app writes a note; no refresh button, no
+    // activation — one poll interval later the row is there
+    std::fs::write(notes.join("polled.md"), "# Polled\n").unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-item-polled.md").is_some(),
+        "the poll lands a note written outside the app"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "4 notes · 0 pinned",
+        "the head's count followed the same install"
+    );
+
+    // an unchanged store is not re-installed: the poll's frames leave the
+    // tree's own `Arc` alone, so the rows keep their identity and nothing
+    // repaints for a walk that found the same files
+    let before = page.read_with(cx, |page, _| page.tree_identity_for_probe());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_identity_for_probe()),
+        before,
+        "a poll that found no change installs no new tree"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn refresh_reloads_a_clean_open_note_and_conflicts_a_dirty_one(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -3291,6 +3395,71 @@ fn search_scope_chip_narrows_to_the_pinned_repo(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A search that hits a cap says so once, in the results head, instead of
+/// letting a partial answer read as the whole store.
+#[gpui::test]
+fn a_capped_search_marks_its_results_head(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-capped");
+    let notes = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // an ordinary search over three notes fits its budget: no mark
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("alpha", window, cx));
+        page.update(cx, |page, cx| page.run_search_for_probe("alpha".into(), cx));
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "search-results-capped").is_none(),
+        "a search inside its caps claims no cap"
+    );
+
+    // a note over the 2 MB content cap is not read; the head must say the
+    // answer is partial rather than "No matches."
+    let big = notes.join("huge.md");
+    let mut body = String::from("# Huge\n\needle\n");
+    body.push_str(&"x".repeat(2 * 1024 * 1024));
+    std::fs::write(&big, body).unwrap();
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("needle", window, cx));
+        page.update(cx, |page, cx| {
+            page.run_search_for_probe("needle".into(), cx)
+        });
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| page.update(cx, |page, cx| page.open_search_results_for_probe(cx)));
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "search-results-card").is_some(),
+        "the full results open"
+    );
+    assert!(
+        bounds(cx, "search-results-capped").is_some(),
+        "the results head marks a capped search"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn ctrl_shift_f_opens_the_full_results(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -3914,6 +4083,53 @@ fn backlinks_list_the_linking_note(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A note linked from more notes than the panel shows states the cap at the
+/// list's foot, so a clipped list does not read as the whole answer.
+#[gpui::test]
+fn the_backlinks_panel_states_its_cap(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-backlinks-cap");
+    let alpha = home.join("notes/projects/alpha");
+    let beta = home.join("notes/projects/beta/beta.md");
+    // 201 linking notes: one over the panel's 200-row cap
+    for index in 0..201 {
+        std::fs::write(
+            alpha.join(format!("linker-{index:03}.md")),
+            format!("# Linker {index}\n\nsee [[beta]]\n"),
+        )
+        .unwrap();
+    }
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: Some(beta.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "notes-context-toggle");
+    click(cx, "context-tab-links");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "context-link-0").is_some(),
+        "the linking notes are listed"
+    );
+    assert!(
+        bounds(cx, "backlinks-capped").is_some(),
+        "the panel says it stopped at its cap"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Everything the user arranges comes back on relaunch: the open note, the
 /// tree's expanded folders, the hidden list pane, the rail's section and the
 /// scope the up button reached.
@@ -4359,14 +4575,16 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
     cx.update(|window, cx| drop(window.draw(cx)));
 
     // A right click on a tree row opens the menu; the four rows that answer a
-    // tree key print that key as a right-aligned keycap.
+    // tree key print that key as a right-aligned keycap. The rows are the
+    // kit's `controls::menu_row`, so the keycap carries the family's
+    // `menu-key-<keys>` selector (Station and Agent probes read the same).
     right_click(cx, "note-item-note.md");
     let card = bounds(cx, "notes-row-menu").expect("the tree row menu opens on a right click");
     for (row, key) in [
-        ("notes-menu-open", "notes-menu-open-key"),
-        ("notes-menu-rename", "notes-menu-rename-key"),
-        ("notes-menu-duplicate", "notes-menu-duplicate-key"),
-        ("notes-menu-trash", "notes-menu-trash-key"),
+        ("notes-menu-open", "menu-key-Enter"),
+        ("notes-menu-rename", "menu-key-F2"),
+        ("notes-menu-duplicate", "menu-key-Ctrl D"),
+        ("notes-menu-trash", "menu-key-Del"),
     ] {
         let row_bounds = bounds(cx, row).unwrap_or_else(|| panic!("{row} missing from the frame"));
         let key_bounds = bounds(cx, key).unwrap_or_else(|| panic!("{key} missing from the frame"));
@@ -4386,10 +4604,20 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
             "{key} stays inside the menu card"
         );
     }
-    assert!(
-        bounds(cx, "notes-menu-open-tab-key").is_none(),
-        "a row with no shortcut draws no keycap"
-    );
+    // The rows are the kit's `controls::menu_row`, not the app's own copy.
+    for row in ["notes-menu-open", "notes-menu-rename"] {
+        let row_bounds = bounds(cx, row).expect("the row");
+        println!("ROW {row} = {}", row_bounds.size.height);
+    }
+    //
+    // A row with no shortcut prints no keycap: the family's own selector is
+    // absent, and so is the old app-side one.
+    for absent in ["menu-key-Shift O", "notes-menu-open-tab-key"] {
+        assert!(
+            bounds(cx, absent).is_none(),
+            "{absent} is drawn by a row with no shortcut"
+        );
+    }
 
     // The pinned scope is a flat list with no tree cursor: it answers none of
     // those keys, so its menu prints no keycaps.
@@ -4398,10 +4626,10 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
     right_click(cx, "note-item-note.md");
     assert!(bounds(cx, "notes-row-menu").is_some());
     for key in [
-        "notes-menu-open-key",
-        "notes-menu-rename-key",
-        "notes-menu-duplicate-key",
-        "notes-menu-trash-key",
+        "menu-key-Enter",
+        "menu-key-F2",
+        "menu-key-Ctrl D",
+        "menu-key-Del",
     ] {
         assert!(
             bounds(cx, key).is_none(),
@@ -4530,7 +4758,7 @@ fn the_tab_menu_opens_on_a_right_click_and_closes_a_tab(cx: &mut TestAppContext)
         assert!(bounds(cx, row).is_some(), "{row} is in the tab menu");
     }
     let row = bounds(cx, "notes-tab-menu-close").expect("the Close row");
-    let key = bounds(cx, "notes-tab-menu-close-key").expect("Close carries its keycap");
+    let key = bounds(cx, "menu-key-Ctrl W").expect("Close carries its keycap");
     let row_right = row.origin.x + row.size.width;
     let key_right = key.origin.x + key.size.width;
     assert!(
