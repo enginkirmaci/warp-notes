@@ -456,6 +456,8 @@ pub struct NotesPage {
     /// The OS title the last frame set, so an unchanged activity string does
     /// not touch the window again.
     window_title: String,
+    /// A retry frame was asked for while the answer is unknown.
+    zoom_retry: bool,
     /// Ctrl+F in the editor: the find bar, its byte ranges and the current hit.
     find_open: bool,
     find: Entity<InputState>,
@@ -754,6 +756,7 @@ impl NotesPage {
             search_running: false,
             running_open: false,
             window_title: String::new(),
+            zoom_retry: false,
             find_open: false,
             find,
             find_hits: Vec::new(),
@@ -5767,12 +5770,12 @@ impl NotesPage {
     /// drag region, or window controls. The shell's bar: the brand mark and
     /// name, the repo-scope chip when launch pinned one, the list toggle,
     /// then the window controls.
-    fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // the platform's flag is not enough on Wayland — see the kit helper
         let maximized = shell::is_window_maximized(window, cx);
         // a floating Wayland surface has no maximize state, so the control is
         // not drawn where it could not act — see the kit helper
-        let zoom_available = shell::zoom_control_available(window);
+        let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
         shell::title_bar()
             .px(px(14.))
             // the whole bar drags; the window buttons occlude it from the
