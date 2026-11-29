@@ -7832,7 +7832,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7853,16 +7853,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.153"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.153#8c04560233aae526cc1fe93ed5e400350a6d46a7"
+version = "0.2.171"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.153"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.153#8c04560233aae526cc1fe93ed5e400350a6d46a7"
+version = "0.2.171"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -7877,8 +7877,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.153"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.153#8c04560233aae526cc1fe93ed5e400350a6d46a7"
+version = "0.2.171"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -7890,8 +7890,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.153"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.153#8c04560233aae526cc1fe93ed5e400350a6d46a7"
+version = "0.2.171"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -7905,8 +7905,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.153"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.153#8c04560233aae526cc1fe93ed5e400350a6d46a7"
+version = "0.2.171"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
 dependencies = [
  "anyhow",
  "gpui-kit",
