@@ -42,13 +42,19 @@ fn parse_launch() -> Launch {
     launch
 }
 
+/// Whether one launch argument asks for the version line. It takes an
+/// `OsStr`, not a `&str`, because the argv it reads comes from `args_os`:
+/// a non-UTF-8 argument must be an ignored argument, never a panic before
+/// the window opens.
+fn is_version_arg(arg: &std::ffi::OsStr) -> bool {
+    arg == "--version" || arg == "-V"
+}
+
 fn main() {
     // The support contract, before migrations and logging: `--version` answers
-    // with the same line the About screen copies.
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
+    // with the same line the About screen copies. args_os for the same reason
+    // parse_launch uses it — `std::env::args()` panics on invalid UTF-8.
+    if std::env::args_os().skip(1).any(|arg| is_version_arg(&arg)) {
         let build = warpui_kit_core::build_info!();
         println!(
             "{}",

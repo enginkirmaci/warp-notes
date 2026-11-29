@@ -8,7 +8,7 @@
 
 use crate::paths::default_store_root;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const SEARCH_FILE_CAP: usize = 2000;
 
@@ -17,9 +17,11 @@ pub use warpui_kit_platform::notes::{
     NotesSearchHit, repo_notes_root, sanitize_entry_name, search_capped,
 };
 
-/// One entry of the notes tree. Children are `Rc`s: the UI flattens the
+/// One entry of the notes tree. Children are `Arc`s: the UI flattens the
 /// visible rows on every render, and a collapsed 2000-note store must copy
-/// pointers there, not every name and path.
+/// pointers there, not every name and path. `Arc` rather than `Rc` because
+/// the tree is now walked on the background executor (window activation and
+/// quick open), and a `Send` walk needs a `Send` tree.
 #[derive(Clone, Debug)]
 pub struct NotesTreeItem {
     pub name: String,
@@ -28,7 +30,7 @@ pub struct NotesTreeItem {
     /// The file's last write, read once while the tree is walking: the list's
     /// row stamp reads this instead of stat-ing every visible row per frame.
     pub modified: Option<std::time::SystemTime>,
-    pub children: Vec<Rc<NotesTreeItem>>,
+    pub children: Vec<Arc<NotesTreeItem>>,
 }
 
 pub fn resolve_store_root(configured: &str) -> PathBuf {
@@ -56,14 +58,14 @@ pub fn resolve_note_in_store(store_root: &Path, requested: &Path) -> anyhow::Res
     Ok(resolved)
 }
 
-pub fn load_tree(repo_notes_root: &Path) -> Vec<Rc<NotesTreeItem>> {
+pub fn load_tree(repo_notes_root: &Path) -> Vec<Arc<NotesTreeItem>> {
     if !repo_notes_root.is_dir() {
         return Vec::new();
     }
     load_directory(repo_notes_root)
 }
 
-fn load_directory(directory: &Path) -> Vec<Rc<NotesTreeItem>> {
+fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
     let mut folders = Vec::new();
     let mut notes = Vec::new();
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -81,14 +83,14 @@ fn load_directory(directory: &Path) -> Vec<Rc<NotesTreeItem>> {
             continue;
         }
         match entry.file_type() {
-            Ok(t) if t.is_dir() => folders.push(Rc::new(NotesTreeItem {
+            Ok(t) if t.is_dir() => folders.push(Arc::new(NotesTreeItem {
                 children: load_directory(&entry.path()),
                 name,
                 full_path: entry.path(),
                 is_folder: true,
                 modified: entry.metadata().ok().and_then(|meta| meta.modified().ok()),
             })),
-            Ok(_) if name.to_lowercase().ends_with(".md") => notes.push(Rc::new(NotesTreeItem {
+            Ok(_) if name.to_lowercase().ends_with(".md") => notes.push(Arc::new(NotesTreeItem {
                 name,
                 full_path: entry.path(),
                 is_folder: false,

@@ -184,7 +184,7 @@ impl NotesPage {
             return kit::row_with_desc(
                 "settings-row-Store",
                 "Notes store",
-                "Warp Station launches this window with --store; edit its notes_store_path there.",
+                "This window's --store wins and is remembered; a bare launch reopens it.",
                 div()
                     .min_w_0()
                     .max_w(px(360.))
@@ -256,8 +256,8 @@ impl NotesPage {
                 .text_size(px(theme::font_control()))
                 .text_color(theme::text_dim())
                 .hover(|style| style.bg(theme::accent_soft()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_trash_dialog(cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_trash_dialog(window, cx);
                 }))
                 .child("Open Trash"),
             false,

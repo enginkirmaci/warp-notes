@@ -135,10 +135,12 @@ fn only_installed_siblings_are_listed(cx: &mut TestAppContext) {
     fake_binary(&bin, "warp-station", "Warp Station 9.9.9 (abc1234) · dev");
 
     let original = std::env::var_os("PATH");
-    let mut entries = vec![bin];
-    if let Some(rest) = &original {
-        entries.extend(std::env::split_paths(rest));
-    }
+    // The scratch bin is the whole PATH on purpose. A sibling is found next to
+    // `current_exe()` and on `PATH`, so keeping the real PATH would let any
+    // suite app installed on this machine answer `--version` and turn the
+    // "not installed" rows into found ones — the probe would then pass only on
+    // a bare runner.
+    let entries = vec![bin];
     // SAFETY: process-global env, restored by the guard when the test ends
     unsafe {
         std::env::set_var("PATH", std::env::join_paths(entries).expect("join PATH"));

@@ -58,8 +58,12 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
   `warpui_kit_platform::notes`; keep the on-disk format compatible.
 - A standalone launch uses `UiPrefs.store_path` when set; Settings edits the
   path and applies it immediately (flush the old tabs, clear them, reload the
-  tree). `--store` wins and makes that row read-only, because the next Warp
-  Station launch would pass its setting again.
+  tree). `--store` wins and makes that row read-only for the window, because
+  the next Warp Station launch would pass its setting again — but it is also
+  written to `UiPrefs.store_path`, so the next bare launch (a desktop entry, a
+  terminal) reopens it instead of falling back to `~/notes`. Only a store that
+  exists is remembered: a typo in a shortcut must not repoint every later
+  launch.
 - Trash lives at `<store>/.warp-notes/trash/<deleted-ms>-<4hex>/`: a `path`
   text file holds the store-relative original and `payload` is the moved
   file or folder. Trash is store-root-scoped even when the tree is pinned to
@@ -113,16 +117,35 @@ unaffected; delete the file to build against the tag again.
   live editor, row actions, keyboard tree/search selection, Trash/Undo and
   the Trash dialog, quick open, recent/pinned notes, store-wide and full
   search, tabs/back-forward, the Outline/Backlinks panel, task checkboxes,
-  list continuation, wikilinks, and the `--repo`/`--root`/`--note` launch
+  list continuation, wikilinks, the pinned scope's own key map, the find
+  bar's revision-fresh count, a dialog's focus return, and the
+  `--repo`/`--root`/`--note` launch
   contract.
+- `tests/version_probe.rs` runs the real binary for the `--version` contract,
+  including a non-UTF-8 argv element (`args_os` must ignore it, not panic).
 - `tests/layout_migration.rs` drives the scratch-HOME migration end to end.
   HOME is process-global, so scenarios take turns behind its lock.
 - The tree's cursor belongs to `tree_focus`: arrows scroll it into view and
   its raised emphasis only shows while the tree owns the keys. A field or the
   editor keeps its own arrows; do not add a window-level tree key handler.
+  The Pinned scope is the second list over the same pane and copies the map:
+  its own `pinned_focus`, its own `on_key_down` (`handle_pinned_key`), the same
+  arrows/Home/End/Page/Enter/F2/Delete over `pinned_rows()`, and the scope
+  switch focuses the list it just revealed. `list_focus()` is the drawn scope's
+  handle, and `Ctrl+Shift+E`, the strip's home tab, a row click and
+  `restore_focus()` all route through it, so a hidden list never takes the
+  keys. The tree's handler returns early in the Pinned scope; `Tab` is still
+  the pane move.
 - The keyboard sheet is `warpui_kit_core::shortcuts::dialog`; `Ctrl+/` opens
   it and `?` is the alias while no text field or the editor owns the keys. The
-  card takes the focus and every close returns it to `page_focus`.
+  card takes the focus and every close returns it to `page_focus`. Every other
+  dialog and menu (the prompt, Trash, the row and tab menus, the license card)
+  hands the keys back through `restore_focus()`: the drawn list pane when it is
+  on screen, the page root otherwise.
+- The find bar's hits are cached against the editor's `revision()` and the
+  open note (`keep_find_current` on every render), so typing, the format
+  bar, Undo, a reload or a note switch recompute the count and the byte ranges
+  before the next Enter walks them.
 - `warpui_kit_core::pane_nav` carries the two panes: the tree's `Tab` focuses
   the editor, `Shift+Tab` is a no-op at the row start, and the editor keeps
   `Tab`/`Shift+Tab` for indent/outdent — `Ctrl+Shift+E` stays the way back.

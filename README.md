@@ -38,7 +38,8 @@ needs the usual Wayland/Vulkan development packages.
 
 - **One notes store on disk**: `~/notes`, one repository per folder under
   `projects/`. A standalone window can point it anywhere from Settings; a
-  `--store` launch, including Warp Station's, wins.
+  `--store` launch, including Warp Station's, wins and is remembered, so the
+  next bare launch reopens the same store.
 - **A live editor** that works like Obsidian's live preview: markdown renders
   in place with its syntax hidden until the caret touches it, checkboxes
   toggle on click, Enter continues lists, links and `[[wikilinks]]` open on
@@ -64,7 +65,7 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 
 | Flag | What it does |
 | --- | --- |
-| `--store` | the notes store root; defaults to `~/notes` or the path saved in Settings. Warp Station passes its resolved `notes_store_path` and wins over the local field. |
+| `--store` | the notes store root; defaults to `~/notes` or the path saved in Settings. Warp Station passes its resolved `notes_store_path` and wins over the local field; the path is remembered for the next bare launch when it exists. |
 | `--repo` | pins the tree to one repository's folder under `projects/` |
 | `--root` | opens the whole store outright, beating a `--repo` pin |
 | `--note` | opens that note right away (absolute, or store-relative) |

@@ -1038,6 +1038,295 @@ fn ctrl_f_opens_find_and_selects_the_first_match(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The list head's counts and the pinned rows read the note paths cached
+/// with the tree, and window activation walks the store on the background
+/// executor: before NT3 each of those was a full re-walk of the store on the
+/// UI thread, per frame for the counts.
+#[gpui::test]
+fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-walk-cache");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // the counts are settled from the installed tree without a second walk
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "3 notes · 0 pinned"
+    );
+
+    // Refresh returns to its frame before the store is read: the walk runs on
+    // the background executor, so the frame that pressed the button still
+    // has the old tree and the new note lands on a later frame.
+    std::fs::write(alpha.join("fresh.md"), "# Fresh\n").unwrap();
+    // the refresh runs synchronously as far as the caller returns: the store
+    // walk is handed to the executor, so the cached paths are still the old
+    // tree when this call comes back
+    cx.update(|window, cx| {
+        page.update(cx, |page, cx| page.refresh_from_disk_for_probe(window, cx));
+    });
+    assert!(
+        !cx.read_entity(&page, |page, _| page.note_paths_for_probe())
+            .iter()
+            .any(|path| path.file_name().and_then(|name| name.to_str()) == Some("fresh.md")),
+        "the refresh did not read the store on the frame's own thread"
+    );
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-item-fresh.md").is_some(),
+        "the background walk still lands the note"
+    );
+    // and the head's count followed the same install
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "4 notes · 0 pinned"
+    );
+
+    // pin the new note: the pinned rows are membership tests against the
+    // cached paths, so the pin shows up without re-walking
+    click(cx, "note-item-fresh.md");
+    click_str(cx, "note-actions-fresh.md");
+    click(cx, "notes-menu-pin");
+    click(cx, "notes-list-scope-pinned");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-item-fresh.md").is_some(),
+        "the pinned row draws from the cached paths"
+    );
+    assert!(bounds(cx, "notes-pinned-empty").is_none());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Closing a dialog or a menu hands the keyboard back to the list it was
+/// opened over. Before NT5 only the shortcut sheet restored focus, so
+/// escaping a rename left the keys on a field that was no longer drawn and
+/// the next arrow did nothing until a click.
+#[gpui::test]
+fn closing_a_dialog_returns_the_keys_to_the_list(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-focus-return");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    let tree_focus = page.read_with(cx, |page, _| page.tree_focus_handle());
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    let cursor = page
+        .read_with(cx, |page, _| page.tree_cursor_for_probe())
+        .expect("the focused tree parked a cursor");
+
+    // the rename prompt: opening it takes the keys, Escape must give them back
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-prompt-card").is_some(),
+        "F2 opens the rename prompt"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-prompt-card").is_none(),
+        "Escape closes the prompt"
+    );
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "the tree has the keys back after the prompt closes"
+    );
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    assert_ne!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(cursor.clone()),
+        "the arrow moves the tree cursor instead of going nowhere"
+    );
+
+    // the row menu's scrim is the same promise
+    let row_cursor = page.read_with(cx, |page, _| page.tree_cursor_for_probe());
+    right_click(cx, "note-item-note.md");
+    assert!(bounds(cx, "notes-row-menu").is_some());
+    cx.simulate_click(Point::new(px(900.), px(600.)), Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-row-menu").is_none(),
+        "a press outside dismisses the row menu"
+    );
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "the tree has the keys back after the row menu closes"
+    );
+    let before_arrow = page.read_with(cx, |page, _| page.tree_cursor_for_probe());
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    assert_ne!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        before_arrow,
+        "the tree answers the next arrow after the menu closes"
+    );
+    let _ = row_cursor;
+
+    // and the Trash dialog, opened from Settings
+    click(cx, "rail-settings");
+    click(cx, "settings-trash-open");
+    assert!(bounds(cx, "notes-trash-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-trash-dialog").is_none(),
+        "Escape closes the Trash dialog"
+    );
+    let page_focus = page.read_with(cx, |page, _| page.page_focus_handle());
+    assert!(
+        cx.update(|window, _| page_focus.is_focused(window)),
+        "with the list out of the section, the page root takes the keys"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The find bar counts matches of the text that is on screen: before NT2 the
+/// count and the byte ranges were walked only when the term changed, so any
+/// edit (typing, the format bar, Undo, a reload) left Enter selecting offsets
+/// of a document that no longer existed.
+#[gpui::test]
+fn the_find_count_follows_an_edit(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-f",
+            warp_notes::ui::notes::OpenFind,
+            None,
+        )]);
+    });
+
+    let home = temp_home("warpnotes-probe-find-stale");
+    let note = home.join("notes/projects/alpha/note.md");
+    std::fs::write(&note, "# Note\n\nneedle one\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.find_hit_count_for_probe()),
+        1,
+        "one needle in the seeded note"
+    );
+
+    // editing the document moves the count: a stale bar would still say 1
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| {
+        let text = editor.read(cx).value().to_string();
+        editor.update(cx, |state, cx| {
+            state.replace_all(format!("{text}needle two\n"), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.find_hit_count_for_probe()),
+        2,
+        "the count follows the text the user just typed"
+    );
+
+    // Enter walks the recomputed matches, so the second one is now reachable
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let second = page.read_with(cx, |page, cx| page.editor_selected_range(cx));
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            &page.editor_value(cx)[second.clone()],
+            "needle",
+            "Enter selects a match of the current text: {second:?}"
+        );
+    });
+    assert!(
+        second.start > 16,
+        "the second match is later in the document: {second:?}"
+    );
+
+    // a format-bar op is an edit too: the bar's own bold wraps nothing here,
+    // so type the same term into the new text and watch the count settle
+    cx.update(|window, cx| {
+        let text = editor.read(cx).value().to_string();
+        editor.update(cx, |state, cx| {
+            state.replace_all(format!("{text}needle three\n"), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.find_hit_count_for_probe()),
+        3,
+        "every further edit recomputes the matches"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A store with thousands of notes must cost what a small one costs: the tree
 /// is virtualized, so only the rows in the viewport are laid out. Before the
 /// `uniform_list` change every note became an element on every frame.
@@ -2500,6 +2789,274 @@ fn pinned_notes_render_and_unpin(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The Pinned scope is a list like the tree, so it must own the keyboard the
+/// moment it is drawn: before NT1 it had no focus handle at all, and every
+/// cursor key was swallowed by the tree handler that had already returned.
+#[gpui::test]
+fn the_pinned_scope_answers_the_tree_keys(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-pinned-keys");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    // focus listeners only reach the page while the window counts as active
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // two pins, so an arrow has somewhere to go
+    click(cx, "note-item-note.md");
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-pin");
+    click(cx, "note-item-task.md");
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-pin");
+
+    // switching to Pinned hands the keys to the pinned list itself
+    click(cx, "notes-list-scope-pinned");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_scope_for_probe()),
+        "pinned"
+    );
+    let pinned_focus = page.read_with(cx, |page, _| page.pinned_focus_handle());
+    assert!(
+        cx.update(|window, _| pinned_focus.is_focused(window)),
+        "the scope switch focuses the pinned list, not the hidden tree"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.list_focused_for_probe()),
+        "the pinned list reads as the armed list"
+    );
+
+    // Down lands on the first pin, Down again on the second
+    let first = page.read_with(cx, |page, _| page.tree_cursor_for_probe());
+    assert_eq!(first, None, "the cursor started clean on the scope switch");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    let after_one = page
+        .read_with(cx, |page, _| page.tree_cursor_for_probe())
+        .expect("Down parks the cursor on the first pin");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    let after_two = page
+        .read_with(cx, |page, _| page.tree_cursor_for_probe())
+        .expect("Down steps the pinned cursor");
+    assert_ne!(
+        after_one, after_two,
+        "the arrow moves the cursor between the two pins"
+    );
+
+    // End/Home are the ends of the flat list, and Enter opens the cursor row
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    draw(cx);
+    let first_row = page.read_with(cx, |page, _| page.tree_cursor_for_probe());
+    assert_eq!(
+        first_row.clone(),
+        Some(after_one.clone()),
+        "Home returns to the first pin"
+    );
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(after_two.clone()),
+        "End goes to the last pin"
+    );
+    // F2 is the pinned list's too, and Escaping the rename hands the keys
+    // back to the list it was opened over
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-prompt-card").is_some(),
+        "F2 opens the rename prompt from the pinned list"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(bounds(cx, "notes-prompt-card").is_none());
+    assert!(
+        cx.update(|window, _| pinned_focus.is_focused(window)),
+        "closing the prompt returns the keys to the pinned list"
+    );
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(after_one.clone()),
+        "the pinned list still answers the cursor keys after the prompt"
+    );
+
+    // Enter opens the row under the cursor
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(after_two.clone()),
+        "Enter opens the pinned row under the cursor"
+    );
+
+    // a click on a pinned row opens it like the tree's: the cursor follows the
+    // click and the editor takes the keys (opening a note is the point)
+    click(cx, "note-item-note.md");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(home.join("notes/projects/alpha/note.md")),
+        "a click on a pinned row opens that note"
+    );
+    // Ctrl+Shift+E is the way back, and it lands on the drawn list
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.update(|window, _| pinned_focus.is_focused(window)),
+        "Ctrl+Shift+E lands on the pinned list while that scope is drawn"
+    );
+
+    // the pane move still works from the pinned list: Tab lands in the editor,
+    // the editor keeps its own Tab, and Ctrl+Shift+E is the way back
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    draw(cx);
+    let editor_focus = page.read_with(cx, |page, cx| {
+        page.editor_handle().read(cx).focus_handle().clone()
+    });
+    assert!(
+        cx.update(|window, _| editor_focus.is_focused(window)),
+        "Tab moves from the pinned list into the editor"
+    );
+
+    // the tree is untouched: switching back to All restores its own handler
+    click(cx, "notes-list-scope-all");
+    draw(cx);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe())
+            .is_some(),
+        "the All scope still answers the tree keys"
+    );
+    assert!(alpha.join("note.md").is_file());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A pinned cursor that steps off the bottom of the list scrolls the list:
+/// the design's "the cursor scrolls into view on every move" applies to the
+/// Pinned scope exactly as it does to the tree.
+#[gpui::test]
+fn the_pinned_cursor_scrolls_into_view(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-pinned-scroll");
+    let alpha = home.join("notes/projects/alpha");
+    // enough pins to overflow the pane at the probe's window height
+    let pinned: Vec<String> = (0..40)
+        .map(|ix| {
+            let name = format!("pin-{ix:02}.md");
+            std::fs::write(alpha.join(&name), "# t\n").unwrap();
+            format!("projects/alpha/{name}")
+        })
+        .collect();
+    // the pins are remembered between sessions, so seed them before the open
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({ "schema_version": 1, "pinned": pinned }).to_string(),
+    )
+    .unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+    click(cx, "notes-list-scope-pinned");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "43 notes · 40 pinned"
+    );
+
+    let before = page.read_with(cx, |page, _| page.pinned_scroll_offset_for_probe());
+    // End walks the cursor to the last of forty rows, well past one screenful
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    draw(cx);
+    let last = page.read_with(cx, |page, _| {
+        page.tree_cursor_for_probe().and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+    });
+    assert_eq!(
+        last.as_deref(),
+        Some("pin-39.md"),
+        "End lands on the last pin"
+    );
+    let after = page.read_with(cx, |page, _| page.pinned_scroll_offset_for_probe());
+    assert!(
+        after.y < before.y,
+        "the pinned list scrolled to keep the cursor in view: {before:?} -> {after:?}"
+    );
+    // and Home brings it back
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    draw(cx);
+    let back = page.read_with(cx, |page, _| page.pinned_scroll_offset_for_probe());
+    assert!(
+        back.y > after.y,
+        "Home scrolls back to the first pin: {after:?} -> {back:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn quick_open_arrows_select_the_next_note(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -3158,6 +3715,84 @@ fn a_store_launched_with_store_is_read_only(cx: &mut TestAppContext) {
     assert!(
         bounds(cx, "field-notes-store").is_none(),
         "--store wins; the path is shown read-only"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `--store` wins for its window and is remembered: before NT7 the launch
+/// store lived in memory only, so the next bare launch (a desktop entry, a
+/// terminal) silently reopened ~/notes and the Settings copy blamed a Warp
+/// Station setting that a standalone launch never consults.
+#[gpui::test]
+fn a_launch_store_is_remembered_for_the_next_launch(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-store-remembered");
+
+    // the launch store is a real directory: a typo in a shortcut must never
+    // repoint every later launch at a path that does not exist
+    let vault = home.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(vault.clone()),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let prefs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        prefs["store_path"],
+        vault.to_string_lossy().as_ref(),
+        "the launch store lands in the versioned prefs"
+    );
+    assert_eq!(
+        prefs["schema_version"], 1,
+        "the versioned store did the write"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A bare launch follows `UiPrefs.store_path`, which is what makes the
+/// remembered `--store` above reach a desktop entry.
+#[gpui::test]
+fn a_bare_launch_opens_the_remembered_store(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-store-bare");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let vault = home.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "store_path": vault.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (handle, page) = open_page(cx, Launch::default());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.store_root_for_probe()),
+        vault,
+        "a launch with no --store opens the remembered one, not ~/notes"
     );
 
     let _ = std::fs::remove_dir_all(&home);
