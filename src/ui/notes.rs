@@ -1061,13 +1061,22 @@ impl NotesPage {
         window.set_window_title(&self.note_window_title());
     }
 
-    /// The idle title: the open note's name, or the app alone.
+    /// The OS title, in the family's order: what runs, else the open note's
+    /// name, else the app alone. Activity leads so a truncated taskbar label
+    /// still carries it, and it goes through the kit formatter so the wording
+    /// cannot drift from every other suite app.
     fn note_window_title(&self) -> String {
-        self.open_note
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| format!("{} — Warp Notes", name.to_string_lossy()))
-            .unwrap_or_else(|| "Warp Notes".to_string())
+        match self.activity() {
+            Some(activity) => {
+                warpui_kit_core::activity::activity_title("Warp Notes", Some(&activity))
+            }
+            None => self
+                .open_note
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| format!("{} — Warp Notes", name.to_string_lossy()))
+                .unwrap_or_else(|| "Warp Notes".to_string()),
+        }
     }
 
     /// Every live background job, in a fixed order: the store search, the
@@ -2155,6 +2164,8 @@ impl NotesPage {
             root
         };
         self.search_running = true;
+        // a frame is what moves the chip and the OS title onto the new job
+        cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(180))
@@ -2882,6 +2893,18 @@ impl NotesPage {
         cx.notify();
     }
 
+    /// Marks the store search as in flight (or landed) without running it —
+    /// for headless probes that assert what the window says while a job runs.
+    /// The real walk waits on a 180 ms timer before it starts and lands in
+    /// one parked step, so a probe has no frame in which to observe it; the
+    /// flag is the same one `run_search` sets, which is all the activity line
+    /// reads.
+    #[doc(hidden)]
+    pub fn set_search_running_for_probe(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.search_running = running;
+        cx.notify();
+    }
+
     /// How many results the last search produced — for headless probes.
     #[doc(hidden)]
     pub fn search_hit_count(&self, _cx: &gpui::App) -> usize {
@@ -3592,13 +3615,10 @@ impl Render for NotesPage {
         self.pane_nav.begin_frame();
         // the OS title: the running jobs when any (the same words the title
         // bar's chip shows), else the open note's name. It is a string, so the
-        // state is written, never animated.
-        let title = match self.activity() {
-            Some(activity) => {
-                warpui_kit_core::activity::activity_title("Warp Notes", Some(&activity))
-            }
-            None => self.note_window_title(),
-        };
+        // state is written, never animated. Recomputing every frame is what
+        // re-titles the window when a job starts or lands: those setters only
+        // flip a flag and notify, and this is the draw that follows.
+        let title = self.note_window_title();
         if self.window_title != title {
             window.set_window_title(&title);
             self.window_title = title;
@@ -3918,6 +3938,8 @@ impl NotesPage {
             return;
         }
         self.about_scanning = true;
+        // a frame is what moves the chip and the OS title onto the scan
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let build = warpui_kit_core::build_info!();
             let members = cx

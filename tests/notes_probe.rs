@@ -1737,6 +1737,51 @@ fn window_title_follows_the_open_note(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The OS title carries running work, in the family's `<activity> — <app>`
+/// order, and returns to the note (or the app) when the job lands.
+#[gpui::test]
+fn window_title_states_the_activity_while_a_job_runs(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-title-activity");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // the store search's in-flight flag is what the activity line reads; a
+    // headless frame never catches the real debounced walk mid-flight
+    page.update(cx, |page, cx| page.set_search_running_for_probe(true, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some("Searching — Warp Notes"),
+        "a running job leads the OS title"
+    );
+
+    // the job lands and the window is idle again, so the app name returns
+    page.update(cx, |page, cx| page.set_search_running_for_probe(false, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some("Warp Notes"),
+        "the title drops the activity when the job lands"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn refresh_sees_an_externally_created_note(cx: &mut TestAppContext) {
     let _guard = hold_home();
