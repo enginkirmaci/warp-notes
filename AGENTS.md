@@ -4,14 +4,10 @@ Read [`../warp-suite/AGENTS.md`](../warp-suite/AGENTS.md) first. This file adds
 only the app-specific facts. The user-facing description is in
 [`README.md`](README.md).
 
-Design plans live in `docs/plans/`: a plan is deleted when its work lands, and the
-rules that still matter move into `README.md` or this file.
-
 ## Shape
 
-One crate, `warp-notes`, with a real library boundary: `src/lib.rs` exposes
-the modules and the binary is a thin bootstrap. The probes build the real
-`NotesPage` through that boundary.
+One crate, `warp-notes`. `src/lib.rs` is the probe boundary (the probes build
+the real `NotesPage`); the binary is a thin bootstrap.
 
 ## Where things live
 
@@ -79,39 +75,8 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 
 ## Tests
 
-```sh
-cargo test -p warp-notes
-cargo build -p warp-notes
-```
-
-### Build output
-
-`target/` is a **symlink** to the suite's shared build cache
-(`~/.cache/warp-suite/target`), so a standalone `cargo build` here and a build
-through `warp-suite/apps/<app>` reuse one dependency tree instead of compiling
-the gpui graph twice. Two consequences:
-
-- `[profile.dev] debug = "line-tables-only"` in this app's `Cargo.toml` must
-  stay identical to warp-suite's root `[profile.dev]`. Cargo keys a crate's
-  fingerprint on the resolved profile, so a different setting makes every
-  shared dependency compile a second time. Set `debug = 2` temporarily only
-  when a session needs gdb/lldb variable inspection.
-- `cargo clean` here removes the **symlink**, not the cache: the next build
-  then creates a real `target/` on the slow disk. Re-link with
-  `ln -s ~/.cache/warp-suite/target target` (or run
-  `warp-suite/scripts/dev/link-apps.sh`, which manages these links).
-
-`.vscode/` carries the F5 setup for this checkout: a `cargo build` task and a
-gdb (Linux) / cppvsdbg (Windows) launch config that reads the binary from
-`target/debug/`.
-
-`.cargo/config.toml` (gitignored, machine-local) points the warpui-kit crates
-at the sibling `warp-suite/kits/` checkout with cargo's `paths` override, so a
-build here uses the same kit sources as a build through
-`warp-suite/apps/<app>` and the two share the compiled kit artifacts. Kit
-breakpoints resolve to `kits/`, not to a `~/.cargo/git/checkouts` copy.
-`Cargo.toml` and `Cargo.lock` keep the pinned tag, so CI's `--locked` build is
-unaffected; delete the file to build against the tag again.
+`cargo test -p warp-notes` runs the probes against the local kits; the shared
+build cache is [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
 
 - `tests/notes_probe.rs` covers the real window: tree, opening a note, the
   live editor, row actions, keyboard tree/search selection, Trash/Undo and
@@ -182,15 +147,3 @@ unaffected; delete the file to build against the tag again.
   `<store>/.warp-notes/trash` first.
 - Add a per-app build script or installer; the suite's `scripts/` owns those.
 
-## Public history and secrets
-
-- Never commit a token, PAT, password, private IP, Wi-Fi SSID, home path or
-  personal email in file content. Use placeholders in docs and examples.
-- Pass credentials through GitHub Actions secrets only; never echo or log
-  them.
-- Before publishing, force-pushing or adding a remote, run this over the
-  current tree and every ref:
-
-  ```sh
-  git grep -n -i -E '192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|/home/[a-z]+|ghp_|gho_|github_pat_|ghs_' -- .
-  ```
