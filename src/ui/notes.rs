@@ -6015,29 +6015,26 @@ impl NotesPage {
             // field between it and the window controls lands on the window's
             // centre; the right side's flexible spacer does the balancing.
             .child(
-                div()
+                shell::title_bar_left()
                     .debug_selector(|| "notes-titlebar-left".into())
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(about::brand_tile(
-                        about::AppId::Notes,
-                        28.,
-                        theme::icon_small(),
-                    ))
+                    // the app's own mark, bare in the accent, then the
+                    // family's two-voice wordmark — both from `AppId::Notes`
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(theme::font_brand()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .whitespace_nowrap()
-                            .child("Warp Notes"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(about::glyph(
+                                about::AppId::Notes,
+                                px(theme::icon_large()),
+                                theme::accent_ink(),
+                            ))
+                            .child(shell::wordmark(about::AppId::Notes)),
                     )
+                    .child(shell::bar_separator())
                     // the family: the sibling apps this window can open, right
-                    // after its own mark and name, behind one separator
+                    // after its own mark and name
                     .child(
                         shell::app_links().child(
                             shell::app_link(
@@ -6318,45 +6315,50 @@ impl NotesPage {
                                 .child(label),
                         )
                     })
-                    .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::hairline()))
-                    .child(crate::ui::window_button(
-                        "notes-minimize",
-                        "icons/icon-window-minimize.svg",
-                        "Minimize",
-                        SHOW_TOOLTIPS,
-                        |_, window, _| window.minimize_window(),
-                    ))
-                    .when(zoom_available, |bar| {
-                        bar.child(shell::window_button(
-                            "notes-zoom",
-                            shell::zoom_label(maximized),
-                            SHOW_TOOLTIPS,
-                            shell::zoom_glyph(maximized, theme::text_muted()),
-                            cx.listener(|_, _, window, cx| {
-                                window.zoom_window();
-                                // the compositor toggles asynchronously —
-                                // nudge a re-render so the maximize/restore
-                                // glyph keeps up
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(shell::window_close_button(
-                        "notes-close",
-                        SHOW_TOOLTIPS,
-                        icon(
-                            "icons/icon-window-close.svg",
-                            px(theme::icon_medium()),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        // the buffers land on disk before the window goes —
-                        // closing is a save point, not a data-loss risk
-                        cx.listener(|this, _, window, cx| {
-                            this.flush_saves(cx);
-                            window.remove_window();
-                        }),
-                    )),
+                    .child(shell::bar_separator())
+                    .child(
+                        shell::window_cluster()
+                            .when(shell::minimize_control_visible(), |row| {
+                                row.child(crate::ui::window_button(
+                                    "notes-minimize",
+                                    "icons/icon-window-minimize.svg",
+                                    "Minimize",
+                                    SHOW_TOOLTIPS,
+                                    |_, window, _| window.minimize_window(),
+                                ))
+                            })
+                            .when(zoom_available, |row| {
+                                row.child(shell::window_button(
+                                    "notes-zoom",
+                                    shell::zoom_label(maximized),
+                                    SHOW_TOOLTIPS,
+                                    shell::zoom_glyph(maximized, theme::text_muted()),
+                                    cx.listener(|_, _, window, cx| {
+                                        window.zoom_window();
+                                        // the compositor toggles asynchronously —
+                                        // nudge a re-render so the maximize/restore
+                                        // glyph keeps up
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(shell::window_close_button(
+                                "notes-close",
+                                SHOW_TOOLTIPS,
+                                icon(
+                                    "icons/icon-window-close.svg",
+                                    px(theme::icon_medium()),
+                                    theme::text_muted(),
+                                )
+                                .into_any_element(),
+                                // the buffers land on disk before the window goes —
+                                // closing is a save point, not a data-loss risk
+                                cx.listener(|this, _, window, cx| {
+                                    this.flush_saves(cx);
+                                    window.remove_window();
+                                }),
+                            )),
+                    ),
             )
             .into_any_element()
     }
