@@ -103,6 +103,25 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - The About list fills itself by spawning `<binary> --version` per sibling at a
   two-second deadline, so a sibling that boots a window would flash on every
   start.
+- **Tabs are per window and not persisted**; only the active note is
+  remembered (`prefs.open_note`), so a `--note` or `--repo` launch never
+  restores a stale tab set into another window. Switching tabs parks the
+  buffer: the text and the caret travel, the undo stack does not.
+- **Delete is immediate plus Undo**, not a confirmation dialog: the note goes
+  to Trash and the toast offers Undo for eight seconds; the Trash card is the
+  recovery surface.
+- **Search is store-wide by default.** The popup's scope chip narrows it to
+  the pinned repo; opening a hit outside the tree scope drops the pin so the
+  tree and the open note agree.
+- **No new external crate for UI shapes.** Reuse the kit's field/menu/
+  text-menu controls and the app's own overlay shell; the quick-open card, the
+  folder picker and the search results all share it.
+- **Rename rewrites wikilinks** (evidence: `rewrite_links_in_scope`); a link
+  that already failed to resolve is left alone, and a conflicted buffer is
+  skipped rather than clobbered.
+- Still deferred, by decision: desktop notification mirror, tags and tag
+  filtering (the parser already emits tag spans), sort by modified, drag/drop,
+  note history, export/print, AI actions and orphan-asset cleanup.
 
 ## Do not
 
