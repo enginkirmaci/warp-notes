@@ -38,10 +38,16 @@ needs the usual Wayland/Vulkan development packages.
   Undo toast. Entries stay for 30 days, and there is no permanent delete
   outside Empty Trash.
 - **Keyboard-first**: `Ctrl+Shift+E` focuses the tree, `Ctrl+P` quick-opens any
-  note, `Ctrl+Shift+F` opens the full search results, `Ctrl+Shift+B` toggles
-  the outline and backlinks panel, and `Ctrl+/` opens the shortcut sheet.
+  note (every match, not a short list), `Ctrl+Shift+K` jumps to the search
+  field from anywhere — including the editor, where plain `Ctrl+K` is the
+  insert-link shortcut — `Ctrl+Shift+F` opens the full search results,
+  `Ctrl+Shift+B` toggles the outline and backlinks panel, and `Ctrl+/` opens
+  the shortcut sheet, which lists the editor's own keys too.
 - **Tabs** under the titlebar: a single click previews, a double click keeps,
-  and a middle click opens a note in a tab of its own.
+  and a middle click opens a note in a tab of its own. A tab comes back to
+  the caret it was left at.
+- **A window that stays put**: it reopens where you left it, at the size you
+  left it.
 
 ## Launch contract
 

@@ -58,6 +58,16 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
   note, so a reload or a note switch recomputes them before the next Enter.
 - `warpui_kit_core::pane_nav` carries the two panes; the editor keeps
   `Tab`/`Shift+Tab` for indent, so `Ctrl+Shift+E` is the way back.
+- `Ctrl+K` is the editor's insert-link: the kit binds it in the editor's key
+  context, and a binding is dispatched before the page's `on_key_down`. The
+  search field's chord is therefore `Ctrl+Shift+K`, handled in the page root
+  where nothing owns it; the keycap, the shortcut sheet and that handler must
+  name the same chord.
+- A tab's caret is saved in `save_for_navigation` and restored after
+  `set_value`. The undo stack and the pixel scroll do not travel (the kit
+  clears both); do not promise them.
+- `UiPrefs.window_box` is sampled on the existing `DISK_POLL` loop and
+  written only when it moved — never per frame, and never with a second timer.
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
