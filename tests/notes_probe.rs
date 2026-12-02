@@ -4904,3 +4904,96 @@ fn the_tab_menu_closes_other_tabs_and_the_tabs_to_its_right(cx: &mut TestAppCont
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The search chord the sheet advertises is the one that actually reaches the
+/// title bar field, and the plain `Ctrl+K` really is the editor's InsertLink
+/// — the sheet used to claim both for search, and only the second was true.
+///
+/// The failure this pins: `Ctrl+K` sits in the editor's own key context as
+/// InsertLink (`warpui-kit-markdown`), and a key binding is dispatched before
+/// the page's `on_key_down`, so with the caret in a note the plain chord wraps
+/// the line in `[]()` instead of focusing search. `Ctrl+Shift+K` is bound
+/// without a context in `main.rs`, exactly like `Ctrl+F`, so it survives the
+/// editor; this probe proves that against the real editor, not a mock.
+#[gpui::test]
+fn search_chord_reaches_the_field_where_the_editor_swallows_ctrl_k(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-chord");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    click(cx, "note-item-note.md");
+    draw(cx);
+    // park the caret at the very start, so a link op has a known shape
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|_, cx| editor.update(cx, |editor, cx| editor.set_selected_range(0..0, cx)));
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+    draw(cx);
+
+    let field_focus = cx.read_entity(&page, |page, cx| page.search_focus_handle(cx));
+    assert!(
+        !cx.update(|window, _| field_focus.is_focused(window)),
+        "the fixture starts with the editor, not the search field, focused"
+    );
+
+    // Ctrl+K with the caret in the note is InsertLink: the text changes and
+    // search stays out of it.
+    cx.simulate_keystrokes("ctrl-k");
+    draw(cx);
+    let linked = page.read_with(cx, |page, cx| page.editor_value(cx));
+    assert_ne!(
+        linked, "# Note\n\nHello **world**.\n",
+        "Ctrl+K in the editor must wrap a link, not quietly focus search"
+    );
+    assert!(
+        linked.starts_with("[]()"),
+        "the kit's InsertLink parks an empty link at the caret: {linked:?}"
+    );
+    assert!(
+        !cx.update(|window, _| field_focus.is_focused(window)),
+        "the plain chord never reaches the search field from the editor"
+    );
+
+    // The chord the sheet advertises does reach it.
+    cx.simulate_keystrokes("ctrl-shift-k");
+    draw(cx);
+    assert!(
+        cx.update(|window, _| field_focus.is_focused(window)),
+        "Ctrl+Shift+K is the search chord that works with the caret in a note"
+    );
+
+    // ...and from the tree, where nothing swallows it, the plain chord still
+    // lands: the old key keeps working everywhere it ever did.
+    cx.simulate_keystrokes("escape ctrl-shift-e");
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-k");
+    draw(cx);
+    assert!(
+        cx.update(|window, _| field_focus.is_focused(window)),
+        "Ctrl+K keeps focusing search outside the editor"
+    );
+
+    assert!(alpha.join("note.md").is_file());
+    let _ = std::fs::remove_dir_all(&home);
+}

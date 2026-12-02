@@ -177,10 +177,13 @@ const TREE_SHORTCUTS: &[(&str, &str)] = &[
 
 /// The editor group: quick open, tabs and history, search, and the note
 /// itself. The editor keeps `Tab`/`Shift+Tab` for indent/outdent, so the way
-/// back to the tree is `Ctrl+Shift+E`.
+/// back to the tree is `Ctrl+Shift+E`. `Ctrl+Shift+K` is the search chord
+/// that works with the caret in a note: the editor's own key context binds
+/// `Ctrl+K` to InsertLink, and a binding wins over the page's key handler, so
+/// the plain chord cannot reach the search field from there.
 const EDITOR_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+P", "Quick open"),
-    ("Ctrl+K", "Search notes"),
+    ("Ctrl+Shift+K", "Search notes"),
     ("Ctrl+Shift+F", "Full search results"),
     ("Ctrl+Shift+B", "Outline and links"),
     ("Ctrl+F", "Find in note"),
@@ -191,27 +194,46 @@ const EDITOR_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+1…9", "Jump to a tab"),
     ("Alt+Left / Right", "Back / forward"),
     ("Ctrl+,", "Settings"),
-    ("Tab / Shift+Tab", "Indent / outdent in the editor"),
     ("Esc", "Close the open layer"),
     ("? / Ctrl+/", "This cheat sheet"),
 ];
 
-/// The shared card's content: the two groups the window's handlers answer to.
+/// The editor's own keys, live in the note: the markdown shortcuts the kit
+/// binds in the editor's key context, plus the indent pair. The sheet lists
+/// them here because they are the map a writer reaches for, and because the
+/// plain `Ctrl+K` row above is taken by InsertLink — a sheet that hid them
+/// would tell the user the wrong story about the keys they just pressed.
+const WRITING_SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+B", "Bold"),
+    ("Ctrl+I", "Italic"),
+    ("Ctrl+K", "Insert link"),
+    ("Ctrl+L", "Toggle task"),
+    ("Ctrl+D", "Delete line"),
+    ("Ctrl+Shift+Z", "Redo"),
+    ("Tab / Shift+Tab", "Indent / outdent"),
+];
+
+/// The shared card's content: the three groups the window's handlers answer
+/// to.
 /// The rows live here once, next to the constants the reports and the probe
 /// check. A field-local key map (find, quick open, prompt) keeps its own keys
 /// in its element, so the sheet stays the window's map.
 fn shortcut_groups() -> Vec<warpui_kit_core::shortcuts::Group> {
-    [("Tree", TREE_SHORTCUTS), ("Editor", EDITOR_SHORTCUTS)]
-        .into_iter()
-        .map(|(title, rows)| {
-            warpui_kit_core::shortcuts::Group::new(
-                title,
-                rows.iter()
-                    .map(|(keys, label)| ((*keys).into(), (*label).into()))
-                    .collect(),
-            )
-        })
-        .collect()
+    [
+        ("Tree", TREE_SHORTCUTS),
+        ("Editor", EDITOR_SHORTCUTS),
+        ("Writing", WRITING_SHORTCUTS),
+    ]
+    .into_iter()
+    .map(|(title, rows)| {
+        warpui_kit_core::shortcuts::Group::new(
+            title,
+            rows.iter()
+                .map(|(keys, label)| ((*keys).into(), (*label).into()))
+                .collect(),
+        )
+    })
+    .collect()
 }
 
 /// What the status bar counts over the open note. Computed once per document
@@ -1697,6 +1719,14 @@ impl NotesPage {
         cx.notify();
     }
 
+    /// Puts the keyboard in the title bar's search field. The one place the
+    /// field is focused from, so the plain `Ctrl+K` and the sheet's
+    /// `Ctrl+Shift+K` cannot drift apart.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
     fn toggle_context_panel(&mut self, cx: &mut Context<Self>) {
         self.context_open = !self.context_open;
         if self.context_open && self.context_tab == ContextTab::Links {
@@ -2995,6 +3025,15 @@ impl NotesPage {
         &self.search
     }
 
+    /// The search field's focus handle — for probes that prove which chord
+    /// really reached the field (the input widget keeps its own handle
+    /// private, and `Entity::focus_handle` needs an `&App` the render path
+    /// does not have).
+    #[doc(hidden)]
+    pub fn search_focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        self.search.read(cx).focus_handle(cx)
+    }
+
     /// Runs the page's search synchronously — for headless probes, which
     /// cannot wait out the field's 180 ms debounce on a real timer.
     #[doc(hidden)]
@@ -3854,8 +3893,17 @@ impl Render for NotesPage {
                     this.toggle_list(cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "k" {
-                    // the design's Ctrl+K: the title bar's search field
-                    this.search.update(cx, |field, cx| field.focus(window, cx));
+                    // the design's Ctrl+K: the title bar's search field.
+                    // Inside the editor this chord never arrives — the kit
+                    // binds it to InsertLink in the editor's own context, and
+                    // a binding beats a key handler — so the field's keycap
+                    // advertises Ctrl+Shift+K instead and this branch keeps
+                    // the plain chord for everywhere else. The shift chord
+                    // lands here too: nothing in the editor's key context
+                    // binds it, so the key reaches this handler and one
+                    // branch serves both, which is why the sheet, the keycap
+                    // and this code cannot disagree.
+                    this.focus_search(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "p" {
                     this.open_palette(window, cx);
@@ -6130,7 +6178,9 @@ impl NotesPage {
                             theme::text_muted(),
                         ))
                         .child(warpui_kit_core::field::input(&self.search).cleanable(true))
-                        .child(warpui_kit_core::field::kbd("Ctrl K"))
+                        // Shift names the chord that also works with the
+                        // caret in a note; the plain one is InsertLink there
+                        .child(warpui_kit_core::field::kbd("Ctrl Shift K"))
                         // the results hang under the field, so the keyboard
                         // belongs to the search while it has text
                         .on_key_down(cx.listener(
@@ -8076,11 +8126,12 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn the_shortcut_sheet_carries_the_tree_and_editor_groups() {
+    fn the_shortcut_sheet_carries_the_tree_editor_and_writing_groups() {
         let groups = super::shortcut_groups();
-        assert_eq!(groups.len(), 2, "the two groups the handlers serve");
+        assert_eq!(groups.len(), 3, "the three groups the handlers serve");
         assert_eq!(groups[0].title.as_ref(), "Tree");
         assert_eq!(groups[1].title.as_ref(), "Editor");
+        assert_eq!(groups[2].title.as_ref(), "Writing");
         for group in &groups {
             let mut seen = std::collections::HashSet::new();
             for (keys, label) in &group.rows {
@@ -8109,7 +8160,13 @@ mod tests {
         assert!(editor.iter().any(|key| key == "Ctrl+Shift+Tab"));
         assert!(editor.iter().any(|key| key == "? / Ctrl+/"));
         assert!(editor.iter().any(|key| key == "Ctrl+F"));
-        assert!(editor.iter().any(|key| key == "Tab / Shift+Tab"));
+        // Search is the shift chord here: the plain Ctrl+K is the editor's
+        // InsertLink, which the Writing group names instead.
+        assert!(editor.iter().any(|key| key == "Ctrl+Shift+K"));
+        assert!(!editor.iter().any(|key| key == "Ctrl+K"));
+        let writing = keys(2);
+        assert!(writing.iter().any(|key| key == "Ctrl+K"));
+        assert!(writing.iter().any(|key| key == "Tab / Shift+Tab"));
     }
 
     #[test]
