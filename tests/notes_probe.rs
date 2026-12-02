@@ -6775,3 +6775,200 @@ fn the_rename_prompt_selects_the_name_it_prefills(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `Ctrl+Shift+T` is the undo for `Ctrl+W`: the tab closes, and the chord brings
+/// it back as a kept tab that takes the focus.
+///
+/// The stack is consumed as it is used — a second press restores the tab that
+/// was closed before it rather than opening the first one twice — and an empty
+/// stack is a no-op, so the chord never invents a tab. Closing the middle tab
+/// is the awkward case the strip has: the re-opened tab is appended rather than
+/// inserted, and what the probe pins is that the path, the kept state and the
+/// focus are all back.
+#[gpui::test]
+fn ctrl_shift_t_reopens_the_closed_tab(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-reopen");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let task = alpha.join("task.md");
+    let list = alpha.join("list.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    open_three_tabs(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), task.clone(), list.clone()]
+    );
+
+    // close the middle tab: the stack holds it, newest first
+    click(cx, "note-tab-close-1");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), list.clone()]
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe()),
+        vec![task.clone()],
+        "a tab closed by its own × lands on the reopen stack"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), list.clone(), task.clone()],
+        "the closed tab is back, and only once"
+    );
+    // the first tab is still the preview `open_three_tabs` left behind; the
+    // reopened one is kept, so the next single click in the list cannot take
+    // its slot over
+    assert!(
+        !page.read_with(cx, |page, _| page.preview_tabs_for_probe())[2],
+        "a reopened tab is kept, not a preview the next click takes over"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(task.clone()),
+        "the reopened note takes the focus"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe())
+            .is_empty(),
+        "reopening consumes the entry"
+    );
+
+    // an empty stack is a no-op, not a duplicate
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), list.clone(), task.clone()],
+        "a second press with nothing closed changes nothing"
+    );
+
+    // newest first: two closes come back in the reverse order of the closes
+    click(cx, "note-tab-close-2");
+    click(cx, "note-tab-close-0");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe()),
+        vec![note.clone(), task.clone()],
+        "the stack is newest first"
+    );
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(note.clone()),
+        "the most recently closed tab comes back first"
+    );
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(task.clone()),
+        "the next press restores the tab closed before it"
+    );
+
+    // "Close other tabs" is a deliberate close too, so the tabs it takes are
+    // re-openable: the menu closes right to left so the strip's indices stay
+    // valid, which puts the leftmost closed tab on top of the stack — the
+    // chords then walk the strip back left to right, the way it read.
+    right_click(cx, "note-tab-1");
+    click(cx, "notes-tab-menu-close-others");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone()]
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe()),
+        vec![list.clone(), task.clone()],
+        "the tabs a menu closed land on the reopen stack"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A note that went away is reported, not recreated.
+///
+/// The trap: `open_note_inner` hands a missing path to `read_note`, which reads
+/// an empty string rather than failing, so a reopen would show a blank note and
+/// the next autosave would leave an empty file where the user deleted one. The
+/// chord checks the disk first and drops the entry instead, in the same short
+/// voice the template menu uses for its own gone file.
+#[gpui::test]
+fn reopening_a_trashed_note_does_not_resurrect_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-reopen-gone");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let task = alpha.join("task.md");
+    let list = alpha.join("list.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    open_three_tabs(cx);
+    click(cx, "note-tab-close-0");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![task.clone(), list.clone()]
+    );
+
+    // the note leaves the disk behind the app's back, as a Trash from another
+    // window would
+    std::fs::remove_file(&note).unwrap();
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        !note.exists(),
+        "the chord must not recreate a note the user deleted"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![task, list],
+        "the strip is untouched and no empty tab appeared"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe()),
+        Some("that note is gone".to_string()),
+        "the app says so in its notice voice"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe())
+            .is_empty(),
+        "a note that is gone is dropped rather than retried on every press"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

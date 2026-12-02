@@ -206,6 +206,12 @@ const CAPPED_SEARCH_WORD: &str = "some notes not read";
 
 const SHOW_TOOLTIPS: bool = true;
 
+/// How many closed tabs one window remembers for `Ctrl+Shift+T`. Ten is a
+/// working session's worth of "oops", not a second history: the stack is a
+/// small undo for the tab strip, and the oldest entry falling off the bottom is
+/// what keeps it from growing without end in a window left open for days.
+const CLOSED_TAB_CAP: usize = 10;
+
 /// The tree group: cursor moves, file actions and the list toggle.
 const TREE_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+E", "Focus the tree"),
@@ -236,6 +242,7 @@ const EDITOR_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+F", "Find in note"),
     ("Ctrl+S", "Save now"),
     ("Ctrl+W", "Close the active tab"),
+    ("Ctrl+Shift+T", "Reopen the last closed tab"),
     ("Ctrl+Tab", "Next tab"),
     ("Ctrl+Shift+Tab", "Previous tab"),
     ("Ctrl+1…9", "Jump to a tab"),
@@ -577,6 +584,14 @@ pub struct NotesPage {
     /// `saved_meta` and `conflict`; the others keep their own baseline.
     open_tabs: Vec<OpenTab>,
     active_tab: usize,
+    /// The paths of the tabs this window closed, newest first, capped at
+    /// `CLOSED_TAB_CAP` — what `Ctrl+Shift+T` reopens. Paths only: the text
+    /// belongs to the tab that closed, and a reopened note reads the disk fresh,
+    /// so an edit made meanwhile is not quietly overwritten with a stale buffer.
+    /// Per window and never persisted: the app deliberately does not restore a
+    /// tab set across launches (roadmap D1), so one window's closed tab is not
+    /// another window's.
+    closed_tabs: Vec<PathBuf>,
     /// Back/forward history over the open sequence (Alt+Left/Right).
     history: Vec<PathBuf>,
     history_index: usize,
@@ -948,6 +963,7 @@ impl NotesPage {
             open_note: None,
             open_tabs: Vec::new(),
             active_tab: 0,
+            closed_tabs: Vec::new(),
             history: Vec::new(),
             history_index: 0,
             dirty: HashMap::new(),
@@ -1772,11 +1788,38 @@ impl NotesPage {
         cx.notify();
     }
 
+    /// Closes a tab and records it for `Ctrl+Shift+T`.
+    ///
+    /// Every close lands on the stack — `×`, middle click, the tab menu's
+    /// Close, and the tabs that "Close other tabs" / "Close tabs to the right"
+    /// take with them — because each of those is the user closing a tab on
+    /// purpose, and a chord that only undid one of them would be a promise the
+    /// menu breaks. The one close that is *not* a user asking for a tab again
+    /// is the Trash: `trash_path` drops the tabs of a note it just deleted in
+    /// one retain, never through this function, so a note the user deleted
+    /// cannot come back as a tab. The push lives here rather than in
+    /// `remove_tab` for exactly that reason: the strip surgery stays reusable,
+    /// and "a user asked for this" is the condition for the stack.
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu = None;
-        if index >= self.open_tabs.len() {
-            return;
+        if let Some(closed) = self.remove_tab(index, window, cx) {
+            self.push_closed_tab(closed);
         }
+        cx.notify();
+    }
+
+    /// The strip surgery behind `close_tab`: drops the tab, saves or reloads
+    /// around it, and hands back the path it closed.
+    fn remove_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        if index >= self.open_tabs.len() {
+            return None;
+        }
+        let path = self.open_tabs[index].path.clone();
         if index == self.active_tab {
             self.save_for_navigation(cx);
             self.open_tabs.remove(index);
@@ -1792,7 +1835,42 @@ impl NotesPage {
                 self.active_tab -= 1;
             }
         }
-        cx.notify();
+        Some(path)
+    }
+
+    /// Pushes a closed tab's path, newest first, capped. A path already on the
+    /// stack moves back to the top rather than doubling: closing `a`, `b`, `a`
+    /// must need one chord per tab, not three presses for two tabs.
+    fn push_closed_tab(&mut self, path: PathBuf) {
+        self.closed_tabs.retain(|closed| closed != &path);
+        self.closed_tabs.insert(0, path);
+        self.closed_tabs.truncate(CLOSED_TAB_CAP);
+    }
+
+    /// `Ctrl+Shift+T`: reopens the newest closed tab, as a kept tab that takes
+    /// the focus, and consumes it so a second press restores the one before it
+    /// instead of duplicating this one. A note already open just activates —
+    /// the app keeps one tab per path, and two strips naming the same note is
+    /// two buffers racing to autosave it.
+    ///
+    /// A path whose file no longer exists is reported in the app's notice voice
+    /// and dropped instead of opened. Opening it would end in a raw OS error
+    /// from `read_note` ("No such file or directory") that reads as a bug
+    /// rather than as "the note is gone", and it would leave an editor holding a
+    /// path with no file behind it — a buffer the next autosave would happily
+    /// write back. Dropping the entry also stops the chord offering it again.
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.closed_tabs.first().cloned() else {
+            return;
+        };
+        self.closed_tabs.remove(0);
+        if path.is_file() {
+            self.expand_to(&path);
+            self.open_note_new_tab(path, window, cx);
+        } else {
+            self.notice(cx, NoticeKind::Info, "that note is gone");
+            cx.notify();
+        }
     }
 
     /// Closes every tab but `keep`, leaving the kept tab active. Activating it
@@ -4024,6 +4102,12 @@ impl NotesPage {
         self.active_tab
     }
 
+    /// The closed-tab stack, newest first — for the reopen probe.
+    #[doc(hidden)]
+    pub fn closed_tabs_for_probe(&self) -> Vec<PathBuf> {
+        self.closed_tabs.clone()
+    }
+
     /// Which open tabs are previews — for headless tab probes.
     #[doc(hidden)]
     pub fn preview_tabs_for_probe(&self) -> Vec<bool> {
@@ -4920,6 +5004,13 @@ impl Render for NotesPage {
                     if !this.open_tabs.is_empty() {
                         this.close_tab(this.active_tab, window, cx);
                     }
+                    cx.stop_propagation();
+                } else if control && event.keystroke.modifiers.shift && event.keystroke.key == "t" {
+                    // the undo for Ctrl+W: nothing in the editor's key context
+                    // binds Ctrl+Shift+T, so the chord reaches this handler
+                    // from the editor too, which is why it lives here with the
+                    // other window chords rather than in main.rs
+                    this.reopen_closed_tab(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "tab" {
                     let len = this.open_tabs.len();
@@ -9791,6 +9882,10 @@ mod tests {
         // InsertLink, which the Writing group names instead.
         assert!(editor.iter().any(|key| key == "Ctrl+Shift+K"));
         assert!(!editor.iter().any(|key| key == "Ctrl+K"));
+        // The undo for Ctrl+W: closing a tab is only cheap to try because the
+        // strip can take it back.
+        assert!(editor.iter().any(|key| key == "Ctrl+W"));
+        assert!(editor.iter().any(|key| key == "Ctrl+Shift+T"));
         let writing = keys(2);
         assert!(writing.iter().any(|key| key == "Ctrl+K"));
         assert!(writing.iter().any(|key| key == "Tab / Shift+Tab"));

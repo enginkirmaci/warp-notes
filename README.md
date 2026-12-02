@@ -47,8 +47,9 @@ needs the usual Wayland/Vulkan development packages.
   `Ctrl+Shift+B` toggles the outline and backlinks panel, and `Ctrl+/` opens
   the shortcut sheet, which lists the editor's own keys too.
 - **Tabs** under the titlebar: a single click previews, a double click keeps,
-  and a middle click opens a note in a tab of its own. A tab comes back to
-  the caret it was left at.
+  and a middle click opens a note in a tab of its own. `Ctrl+Shift+T` reopens
+  the tab you just closed (one window's last ten), and a tab comes back to the
+  caret it was left at.
 - **A window that stays put**: it reopens where you left it, at the size you
   left it.
 
