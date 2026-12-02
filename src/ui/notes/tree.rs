@@ -1,0 +1,1190 @@
+//! The list pane: the file tree, the pinned list over it, the list head
+//! and its cursor — the one surface that owns the left pane.
+
+use crate::notes_store as notes_core;
+use crate::theme;
+use crate::ui::A11y;
+use crate::ui::icon;
+use gpui::prelude::*;
+use gpui::{
+    Context, FontWeight, MouseButton, ScrollEvent, ScrollStrategy, SharedString, Window, div, px,
+    uniform_list,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use warpui_kit_core::{list_nav, motion, pane_nav, shell};
+
+use super::dialogs::{PromptKind, note_word};
+use super::probe::find_tree_item;
+use super::templates::CreateMenu;
+use super::util::{age_label, store_relative};
+use super::{NotesPage, NoticeKind};
+
+/// What the list pane shows: the whole tree, or just the pinned notes. Per
+/// window, like the tree cursor — two windows do not fight over one scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListScope {
+    All,
+    Pinned,
+}
+
+/// Tooltips always show in the standalone window (DevTools gates its own
+/// embedded surfaces by a setting; this app has none).
+/// One tree row: fixed, so `uniform_list` can size the whole list.
+pub const TREE_ROW_HEIGHT: f32 = 44.;
+
+impl NotesPage {
+    pub(super) fn is_pinned(&self, path: &Path) -> bool {
+        let relative = store_relative(&self.store_root, path);
+        self.prefs.pinned.iter().any(|pinned| pinned == &relative)
+    }
+
+    pub(super) fn toggle_pin(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let relative = store_relative(&self.store_root, path);
+        if let Some(index) = self
+            .prefs
+            .pinned
+            .iter()
+            .position(|pinned| pinned == &relative)
+        {
+            self.prefs.pinned.remove(index);
+            self.notice(cx, NoticeKind::Info, "note unpinned");
+        } else {
+            self.prefs.pinned.insert(0, relative);
+            self.prefs.pinned.truncate(200);
+            self.notice(cx, NoticeKind::Info, "note pinned");
+        }
+        self.prefs.save();
+        cx.notify();
+    }
+
+    pub(super) fn open_tree_entry(
+        &mut self,
+        path: PathBuf,
+        is_folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.row_menu = None;
+        self.tree_cursor = Some(path.clone());
+        window.focus(&self.tree_focus, cx);
+        if is_folder {
+            if self.expanded.contains(&path) {
+                self.expanded.remove(&path);
+            } else {
+                self.expanded.insert(path);
+            }
+            self.remember_expanded();
+            cx.notify();
+        } else {
+            self.open_note(path, window, cx);
+        }
+    }
+
+    /// The list pane: the tree tools over the tree, on the shell's list
+    /// surface. Search does not replace the tree — its results are the title
+    /// bar's popup — so the list keeps its scroll and selection while typing.
+    pub(super) fn render_tree(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let can_create = self.notes_scope.is_some() || !self.tree.is_empty();
+        let (notes_count, pinned_count) = self.list_counts();
+        // the left pane of the Tab order, only while the list is drawn: the
+        // scope that is on screen is the one on the row
+        self.pane_nav.register(self.list_focus());
+        let tree_focus = self.tree_focus.clone();
+        let tree = shell::list_pane(self.prefs.list_width)
+            .id("notes-sidebar")
+            .debug_selector(|| "notes-sidebar".into())
+            .track_focus(&tree_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.handle_tree_key(event, window, cx);
+            }))
+            // the head: the live counts, the list's tools, then the scope
+            .child(self.render_list_head(notes_count, pinned_count, can_create, cx))
+            // inline "new note" form, stacked for the narrow column. Both
+            // fields hand Enter up (a single-line input only propagates it),
+            // so one handler here makes Enter submit from either of them and
+            // Escape back out — the form is the keyboard surface, not a pair
+            // of fields the pointer has to leave.
+            .when(self.create_open, |card| {
+                card.child(
+                    div()
+                        .id("note-create-form")
+                        .debug_selector(|| "note-create-form".into())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt_2()
+                        .px_3()
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter" {
+                                this.create_note(window, cx);
+                                cx.stop_propagation();
+                            } else if event.keystroke.key == "escape" {
+                                this.close_create_form(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(warpui_kit_core::field::text(
+                            "field-create_name",
+                            &self.create_name,
+                            window,
+                            cx,
+                        ))
+                        .child(warpui_kit_core::field::text(
+                            "field-create_folder",
+                            &self.create_folder,
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .py_1()
+                                .child(
+                                    div()
+                                        .id("note-create-confirm")
+                                        .a11y_button("Create note")
+                                        .cursor_pointer()
+                                        .rounded(px(6.))
+                                        .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                                        .px_3()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(theme::font_control()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .bg(theme::accent())
+                                        .text_color(theme::on_accent())
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_note(window, cx)
+                                        }))
+                                        .child("Create"),
+                                )
+                                .child(
+                                    div()
+                                        .id("note-create-cancel")
+                                        .a11y_button("Cancel new note")
+                                        .cursor_pointer()
+                                        .rounded(px(6.))
+                                        .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                                        .px_2p5()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(theme::font_control()))
+                                        .text_color(theme::text_muted())
+                                        .hover(|s| s.bg(theme::raised()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_create_form(window, cx);
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        ),
+                )
+            });
+
+        let (list, key) = match self.list_scope {
+            ListScope::All => (self.render_tree_list(cx), "notes-list-all"),
+            ListScope::Pinned => (self.render_pinned_list(cx), "notes-list-pinned"),
+        };
+        let list = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(list);
+        tree.child(motion::enter(key, list)).into_any_element()
+    }
+
+    /// The list pane's keyboard focus this frame: the scope that is drawn.
+    pub(super) fn list_focus(&self) -> &gpui::FocusHandle {
+        match self.list_scope {
+            ListScope::All => &self.tree_focus,
+            ListScope::Pinned => &self.pinned_focus,
+        }
+    }
+
+    /// Whether the drawn list scope owns the keys. The tree's cursor lives in
+    /// both scopes, so its raised emphasis follows whichever list is armed.
+    pub(super) fn list_focused(&self) -> bool {
+        match self.list_scope {
+            ListScope::All => self.tree_focused,
+            ListScope::Pinned => self.pinned_focused,
+        }
+    }
+
+    /// The list head: the live counts over the list's tools, then the scope —
+    /// Warp Station's list-head shape.
+    pub(super) fn render_list_head(
+        &mut self,
+        notes: usize,
+        pinned: usize,
+        can_create: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let page = cx.entity();
+        let choices = vec![
+            warpui_kit_core::settings::Choice::new(
+                "all",
+                format!("All {notes}"),
+                self.list_scope == ListScope::All,
+            ),
+            warpui_kit_core::settings::Choice::new(
+                "pinned",
+                format!("Pinned {pinned}"),
+                self.list_scope == ListScope::Pinned,
+            ),
+        ];
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .px_4()
+            .pt_3p5()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .min_h(px(theme::scaled(30.)))
+                    .child(
+                        div()
+                            .id("notes-list-summary")
+                            .debug_selector(|| "notes-list-summary".into())
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(format!("{notes} {}", note_word(notes))),
+                            )
+                            .child(format!(" · {pinned} pinned")),
+                    )
+                    .when(can_create, |row| {
+                        row.child(
+                            div()
+                                .id("note-new")
+                                .a11y_toggle("New note", self.create_open)
+                                .cursor_pointer()
+                                .rounded(px(6.))
+                                .size(px(theme::scaled(26.)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    // the toggle opens what Ctrl+N opens: the
+                                    // same prefill, the same name field; only
+                                    // closing is a bare state flip, since the
+                                    // form's fields leave with it
+                                    if this.create_open {
+                                        this.close_create_form(window, cx);
+                                    } else {
+                                        this.open_create_form(window, cx);
+                                    }
+                                }))
+                                .child(icon(
+                                    "icons/icon-plus.svg",
+                                    px(theme::icon_small()),
+                                    theme::text_muted(),
+                                )),
+                        )
+                        // the plus keeps its one-click form; the caret beside
+                        // it is the other two ways to start a note, so neither
+                        // the plain flow nor the menu pays for the other
+                        .child(
+                            div()
+                                .id("note-new-menu")
+                                .debug_selector(|| "note-new-menu".into())
+                                .a11y_button("New note options")
+                                .cursor_pointer()
+                                .rounded(px(6.))
+                                .size(px(theme::scaled(26.)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                                    let position = event.position();
+                                    this.row_menu = None;
+                                    this.create_menu = Some(CreateMenu {
+                                        x: position.x.as_f32(),
+                                        y: position.y.as_f32(),
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    "icons/icon-chevron-down.svg",
+                                    px(theme::icon_tiny()),
+                                    theme::text_muted(),
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("notes-collapse-all")
+                            .debug_selector(|| "notes-collapse-all".into())
+                            .a11y_button("Collapse all folders")
+                            .cursor_pointer()
+                            .rounded(px(6.))
+                            .size(px(theme::scaled(26.)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::raised()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.expanded.clear();
+                                // the fold is part of the remembered shell:
+                                // without the save the next launch rejoined
+                                // the previous set and re-expanded everything
+                                this.remember_expanded();
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                "icons/icon-list-bullet.svg",
+                                px(theme::icon_small()),
+                                theme::text_muted(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(warpui_kit_core::settings::segmented(
+                        "notes-list-scope",
+                        choices,
+                        move |key, window, cx| {
+                            let scope = if key.as_ref() == "pinned" {
+                                ListScope::Pinned
+                            } else {
+                                ListScope::All
+                            };
+                            page.update(cx, |this, cx| {
+                                this.set_list_scope(scope, window, cx);
+                            });
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// The pinned scope: the same rows as the tree, flat, newest pin first.
+    ///
+    /// It is a list like the tree, so it owns the keyboard while it is drawn:
+    /// its own focus handle and key map, and the wheel over it scrolls it. A
+    /// pin whose note is gone has no row and is not a cursor stop.
+    pub(super) fn render_pinned_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let rows = self.pinned_rows();
+        let pinned_focus = self.pinned_focus.clone();
+        // the pane's own keys: the tree's cursor keys over the flat row list.
+        // A key it leaves alone bubbles to the tree pane underneath, whose
+        // handler ignores everything in this scope.
+        let pane = div()
+            .id("notes-pinned-pane")
+            .debug_selector(|| "notes-pinned-pane".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .track_focus(&pinned_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.handle_pinned_key(event, window, cx);
+            }));
+        if rows.is_empty() {
+            return pane
+                .child(
+                    div()
+                        .id("notes-pinned-empty")
+                        .debug_selector(|| "notes-pinned-empty".into())
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_muted())
+                        .child("No pinned notes yet"),
+                )
+                .into_any_element();
+        }
+        let editor_text = self.editor.read(cx).value();
+        let mut list = div()
+            .id("notes-pinned-list")
+            .debug_selector(|| "notes-pinned-list".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.pinned_scroll)
+            // the pinned list is the list pane's own scrollable while it is
+            // drawn: a wheel event that moves it is consumed here, so nothing
+            // outside reacts to the same event
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                let handle = this.pinned_scroll.clone();
+                let delta = event.delta.pixel_delta(px(20.)).y;
+                warpui_kit_core::scroll::consume_wheel_by(&handle, delta, cx);
+            }))
+            .flex()
+            .flex_col();
+        for (index, path) in rows.iter().enumerate() {
+            if let Some(item) = self.tree_item_for(path) {
+                list = list.child(self.render_tree_row(&item, 0, index, editor_text.as_ref(), cx));
+            }
+        }
+        pane.child(list).into_any_element()
+    }
+
+    /// What the head prints: "7 notes · 2 pinned".
+    pub(super) fn summary_text(&self) -> String {
+        let (notes, pinned) = self.list_counts();
+        format!("{notes} {} · {pinned} pinned", note_word(notes))
+    }
+
+    /// The list's live counts: every note in the tree, and the pins in scope.
+    pub(super) fn list_counts(&self) -> (usize, usize) {
+        (self.note_paths.len(), self.pinned_rows().len())
+    }
+
+    /// The pinned notes in the current tree scope, in pin order.
+    pub(super) fn pinned_paths(&self) -> Vec<PathBuf> {
+        let scope = self.notes_root();
+        self.prefs
+            .pinned
+            .iter()
+            .map(|relative| self.store_root.join(relative))
+            .filter(|path| path.is_file())
+            .filter(|path| scope.as_ref().is_none_or(|scope| path.starts_with(scope)))
+            .collect()
+    }
+
+    /// The pinned scope's rows: the pins that actually draw, in pin order.
+    /// A pin whose note left the tree has no row, so it must not be a cursor
+    /// stop either — the index the cursor keeps is an index into this. The
+    /// membership test reads the note paths cached with the tree, not a walk
+    /// of it: the list head calls this on every frame.
+    pub(super) fn pinned_rows(&self) -> Vec<PathBuf> {
+        self.pinned_paths()
+            .into_iter()
+            .filter(|path| self.note_paths.contains(path))
+            .collect()
+    }
+
+    /// Where the cursor sits in the pinned rows, if it is still one of them.
+    pub(super) fn pinned_cursor_index(&self, rows: &[PathBuf]) -> Option<usize> {
+        self.tree_cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().position(|row| row == cursor))
+    }
+
+    /// Moves the pinned list's cursor: the tree's cursor keys over a flat row
+    /// list, with the row scrolled into view on every move.
+    pub(super) fn move_pinned_cursor(&mut self, key: list_nav::ListKey, cx: &mut Context<Self>) {
+        let rows = self.pinned_rows();
+        let Some(next) = list_nav::step(
+            self.pinned_cursor_index(&rows),
+            rows.len(),
+            key,
+            self.pinned_page_rows(),
+        ) else {
+            return;
+        };
+        self.tree_cursor = Some(rows[next].clone());
+        self.pinned_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    /// One page of the pinned list, from its measured row height. Falls back
+    /// to the kit's page before the first layout sizes the column.
+    pub(super) fn pinned_page_rows(&self) -> usize {
+        let height = self.pinned_scroll.bounds().size.height;
+        let row = px(theme::scaled(TREE_ROW_HEIGHT));
+        if height > px(0.) && row > px(0.) {
+            let rows = (height / row).max(1.) as usize;
+            if rows > 0 {
+                return rows;
+            }
+        }
+        list_nav::DEFAULT_PAGE
+    }
+
+    /// The pinned pane's keys. It is a list, so it carries the same map the
+    /// tree does — arrows, Home/End, Page, Enter, F2 and Delete — over its own
+    /// flat rows. Tab is not a pane move here: the pinned list is not a
+    /// column beside anything, it is the whole list pane.
+    pub(super) fn handle_pinned_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if let Some(list_key) = list_nav::list_key(event) {
+            match list_key {
+                list_nav::ListKey::Up
+                | list_nav::ListKey::Down
+                | list_nav::ListKey::Home
+                | list_nav::ListKey::End
+                | list_nav::ListKey::PageUp
+                | list_nav::ListKey::PageDown => self.move_pinned_cursor(list_key, cx),
+                list_nav::ListKey::Enter => self.activate_tree_cursor(window, cx),
+                // the pinned list is flat: there is no fold to open and no
+                // child to step into
+                list_nav::ListKey::Left | list_nav::ListKey::Right => return,
+                list_nav::ListKey::Menu => {
+                    let Some(path) = self.tree_cursor.clone() else {
+                        return;
+                    };
+                    self.open_row_menu(path, false, window.mouse_position(), cx);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "d" {
+            if let Some(path) = self.tree_cursor.clone() {
+                self.duplicate_path(path, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        match key {
+            "f2" => {
+                if let Some(path) = self.tree_cursor.clone() {
+                    self.start_prompt(PromptKind::Rename, path, window, cx);
+                }
+            }
+            "delete" | "backspace" => {
+                if let Some(path) = self.tree_cursor.clone() {
+                    self.trash_path(path, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Switch the list's scope; the tree cursor belonged to the old list, and
+    /// so did the keys. The drawn scope takes the keyboard, so a scope switch
+    /// from the segmented control lands on the list it just revealed instead
+    /// of leaving the keys on a hidden one.
+    pub(super) fn set_list_scope(
+        &mut self,
+        scope: ListScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.list_scope == scope {
+            return;
+        }
+        self.list_scope = scope;
+        self.tree_cursor = None;
+        if self.list_visible {
+            match scope {
+                ListScope::Pinned => window.focus(&self.pinned_focus, cx),
+                ListScope::All => window.focus(&self.tree_focus, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// The tree flattened to what is on screen: one entry per visible row,
+    /// with its depth. A note store can hold thousands of notes, and the old
+    /// recursion built an element for every one of them on every frame; the
+    /// flattened form feeds `uniform_list`, which lays out only the rows in
+    /// the viewport.
+    pub(super) fn visible_tree_rows(
+        &self,
+        items: &[Arc<notes_core::NotesTreeItem>],
+        depth: usize,
+        out: &mut Vec<(Arc<notes_core::NotesTreeItem>, usize)>,
+    ) {
+        for item in items {
+            let expanded = self.expanded.contains(&item.full_path);
+            out.push((item.clone(), depth));
+            if item.is_folder && expanded {
+                self.visible_tree_rows(&item.children, depth + 1, out);
+            }
+        }
+    }
+
+    pub(super) fn visible_row_paths(&self) -> Vec<(PathBuf, bool)> {
+        let mut rows = Vec::new();
+        self.visible_tree_rows(&self.tree, 0, &mut rows);
+        rows.into_iter()
+            .map(|(item, _)| (item.full_path.clone(), item.is_folder))
+            .collect()
+    }
+
+    pub(super) fn tree_item_for(&self, path: &Path) -> Option<Arc<notes_core::NotesTreeItem>> {
+        find_tree_item(&self.tree, path)
+    }
+
+    pub(super) fn move_tree_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let rows = self.visible_row_paths();
+        if rows.is_empty() {
+            return;
+        }
+        let Some(current) = self
+            .tree_cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().position(|(path, _)| path == cursor))
+        else {
+            let index = if delta < 0 { rows.len() - 1 } else { 0 };
+            self.tree_cursor = Some(rows[index].0.clone());
+            self.tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        };
+        let next = (current as isize)
+            .saturating_add(delta)
+            .clamp(0, rows.len() as isize - 1) as usize;
+        self.tree_cursor = Some(rows[next].0.clone());
+        self.tree_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(super) fn jump_tree_cursor(&mut self, last: bool, cx: &mut Context<Self>) {
+        let rows = self.visible_row_paths();
+        let index = if last {
+            rows.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let Some((path, _)) = rows.get(index) else {
+            return;
+        };
+        self.tree_cursor = Some(path.clone());
+        self.tree_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// One page of the tree: the rows the viewport currently shows, from the
+    /// heights the last layout measured. Falls back to ten rows before the
+    /// first layout sizes the list.
+    pub(super) fn tree_page_rows(&self) -> usize {
+        let state = self.tree_scroll.0.borrow();
+        let max_offset = state.base_handle.max_offset().y;
+        if let Some(size) = state.last_item_size {
+            let viewport = (size.contents.height - max_offset).max(px(0.));
+            if size.item.height > px(0.) {
+                let rows = (viewport / size.item.height) as usize;
+                if rows > 0 {
+                    return rows;
+                }
+            }
+        }
+        10
+    }
+
+    pub(super) fn page_tree_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = self.tree_page_rows();
+        self.move_tree_cursor(
+            if down {
+                rows as isize
+            } else {
+                -(rows as isize)
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn collapse_or_parent(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.tree_cursor.clone() else {
+            return;
+        };
+        let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
+        if is_folder && self.expanded.contains(&path) {
+            self.expanded.remove(&path);
+            self.remember_expanded();
+        } else if let Some(parent) = path.parent()
+            && self
+                .visible_row_paths()
+                .iter()
+                .any(|(candidate, _)| candidate == parent)
+        {
+            self.tree_cursor = Some(parent.to_path_buf());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn expand_or_child(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.tree_cursor.clone() else {
+            return;
+        };
+        let Some(item) = self.tree_item_for(&path) else {
+            return;
+        };
+        if !item.is_folder {
+            return;
+        }
+        if !self.expanded.contains(&path) {
+            self.expanded.insert(path);
+            self.remember_expanded();
+        } else if let Some(child) = item.children.first() {
+            self.tree_cursor = Some(child.full_path.clone());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn activate_tree_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.tree_cursor.clone() else {
+            return;
+        };
+        let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
+        self.open_tree_entry(path, is_folder, window, cx);
+    }
+
+    pub(super) fn handle_tree_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        // The tree keeps Left/Right for collapse/expand, so only Tab is a
+        // pane move. It is the row start: Shift+Tab goes nowhere, and both
+        // are consumed so the key never wanders into a focus chain.
+        if key == "tab"
+            && let Some(dir) = pane_nav::direction(event)
+        {
+            if dir == pane_nav::PaneDir::Right {
+                let from = self.list_focus().clone();
+                self.pane_nav.move_from(&from, dir, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.alt && matches!(key, "left" | "right") {
+            let delta = if key == "left" { -1 } else { 1 };
+            self.go_history(delta, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // the pinned scope has its own pane and its own key map: this handler
+        // is the tree's, and a key the pinned pane left alone must not move a
+        // selection the user cannot see
+        if self.list_scope == ListScope::Pinned {
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "d" {
+            if let Some(path) = self.tree_cursor.clone() {
+                self.duplicate_path(path, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers.shift && key == "f10" {
+            if let Some(path) = self.tree_cursor.clone() {
+                let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
+                self.open_row_menu(path, is_folder, window.mouse_position(), cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        match key {
+            "down" => self.move_tree_cursor(1, cx),
+            "up" => self.move_tree_cursor(-1, cx),
+            "pageup" => self.page_tree_cursor(false, cx),
+            "pagedown" => self.page_tree_cursor(true, cx),
+            "home" => self.jump_tree_cursor(false, cx),
+            "end" => self.jump_tree_cursor(true, cx),
+            "left" => self.collapse_or_parent(cx),
+            "right" => self.expand_or_child(cx),
+            "enter" => self.activate_tree_cursor(window, cx),
+            "f2" => {
+                if let Some(path) = self.tree_cursor.clone() {
+                    self.start_prompt(PromptKind::Rename, path, window, cx);
+                }
+            }
+            "delete" | "backspace" => {
+                if let Some(path) = self.tree_cursor.clone() {
+                    self.trash_path(path, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// A row's left inset: one leading icon slot per tree level, so a child
+    /// starts exactly under its parent folder's icon instead of a few pixels
+    /// left of it.
+    pub(super) fn tree_row_inset(depth: usize) -> gpui::Pixels {
+        px(theme::TREE_INSET + depth as f32 * theme::tree_indent())
+    }
+
+    /// One row of the file tree: 44 px at the base text size, the selected one
+    /// lifted with the accent down its left edge, and a `changes` dot on notes
+    /// with unsaved text.
+    pub(super) fn render_tree_row(
+        &mut self,
+        item: &notes_core::NotesTreeItem,
+        depth: usize,
+        index: usize,
+        editor_text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if item.is_folder {
+            self.render_folder_band(item, depth, index, cx)
+        } else {
+            self.render_note_row(item, depth, index, editor_text, cx)
+        }
+    }
+
+    /// A folder's band: chevron, glyph, quiet name, then how many notes it
+    /// holds — the tree's version of station's group band.
+    pub(super) fn render_folder_band(
+        &mut self,
+        item: &notes_core::NotesTreeItem,
+        depth: usize,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let expanded = self.expanded.contains(&item.full_path);
+        let cursor = self.tree_cursor.as_ref() == Some(&item.full_path);
+        let id = gpui::ElementId::NamedInteger(
+            SharedString::from(format!("note-item-{}-{}", depth, item.name)),
+            index as u64,
+        );
+        let selector_name = item.name.clone();
+        let name_selector = format!("note-name-{}", item.name);
+        let actions = self.row_actions(item, index, cx);
+        div()
+            .id(id)
+            .debug_selector(move || format!("note-item-{}", selector_name))
+            .a11y_tree_item(item.name.clone(), Some(expanded))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(theme::TREE_ICON_GAP))
+            .w_full()
+            .h(px(theme::scaled(TREE_ROW_HEIGHT)))
+            .pl(Self::tree_row_inset(depth))
+            .pr_3()
+            .when(cursor && self.list_focused(), |d| d.bg(theme::raised()))
+            .hover(|s| s.bg(theme::panel()))
+            .on_mouse_down(MouseButton::Right, {
+                let path = item.full_path.clone();
+                let is_folder = item.is_folder;
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_row_menu(path.clone(), is_folder, event.position, cx);
+                    cx.stop_propagation();
+                })
+            })
+            .on_click({
+                let item = item.clone();
+                cx.listener(move |this, _, window, cx| {
+                    this.tree_cursor = Some(item.full_path.clone());
+                    // the row is drawn in one of two scopes, so it focuses the
+                    // list that is actually on screen
+                    let focus = this.list_focus().clone();
+                    window.focus(&focus, cx);
+                    if this.expanded.contains(&item.full_path) {
+                        this.expanded.remove(&item.full_path);
+                    } else {
+                        this.expanded.insert(item.full_path.clone());
+                    }
+                    this.remember_expanded();
+                    cx.notify();
+                })
+            })
+            .child(icon(
+                if expanded {
+                    "icons/icon-chevron-down.svg"
+                } else {
+                    "icons/icon-chevron-right.svg"
+                },
+                px(theme::icon_tiny()),
+                theme::text_faint(),
+            ))
+            .child(icon(
+                "icons/icon-folder.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+            .child(
+                div()
+                    .debug_selector(move || name_selector.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_dim())
+                    .child(item.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        self.folder_counts
+                            .get(&item.full_path)
+                            .copied()
+                            .unwrap_or_default()
+                            .to_string(),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// A note's row: the name at name size, its age on the right, the pin when
+    /// it has one, and the row's verb — a full-width band.
+    pub(super) fn render_note_row(
+        &mut self,
+        item: &notes_core::NotesTreeItem,
+        depth: usize,
+        index: usize,
+        editor_text: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let selected = self.open_note.as_ref() == Some(&item.full_path);
+        let cursor = self.tree_cursor.as_ref() == Some(&item.full_path);
+        let pinned = self.is_pinned(&item.full_path);
+        let unsaved = self.dirty.contains_key(&item.full_path)
+            || (selected && editor_text != self.saved_text.as_str());
+        let age = age_label(item.modified);
+        let id = gpui::ElementId::NamedInteger(
+            SharedString::from(format!("note-item-{}-{}", depth, item.name)),
+            index as u64,
+        );
+        let selector_name = item.name.clone();
+        let name_selector = format!("note-name-{}", item.name);
+        let pin_selector = format!("note-pin-{}", item.name);
+        let pin_path = item.full_path.clone();
+        let actions = self.row_actions(item, index, cx);
+        div()
+            .id(id)
+            .debug_selector(move || format!("note-item-{}", selector_name))
+            .a11y_tree_item(item.name.clone(), None)
+            .relative()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(theme::TREE_ICON_GAP))
+            .w_full()
+            .h(px(theme::scaled(TREE_ROW_HEIGHT)))
+            .pl(Self::tree_row_inset(depth))
+            .pr_3()
+            .when(selected, |d| {
+                d.bg(theme::raised()).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(3.))
+                        .bg(theme::accent()),
+                )
+            })
+            .when(!selected, |d| d.hover(|s| s.bg(theme::panel())))
+            .when(cursor && !selected && self.list_focused(), |d| {
+                d.bg(theme::raised())
+            })
+            // A zero-size marker for the focus-emphasis probe: it is in the
+            // frame exactly when this cursor row is drawn with the gate open.
+            .when(cursor && self.list_focused(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(0.))
+                        .debug_selector(|| "note-cursor-emphasis".into()),
+                )
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let path = item.full_path.clone();
+                let is_folder = item.is_folder;
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_row_menu(path.clone(), is_folder, event.position, cx);
+                    cx.stop_propagation();
+                })
+            })
+            .on_click({
+                let item = item.clone();
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    this.tree_cursor = Some(item.full_path.clone());
+                    // the row is drawn in one of two scopes, so it focuses the
+                    // list that is actually on screen
+                    let focus = this.list_focus().clone();
+                    window.focus(&focus, cx);
+                    if event.click_count() > 1 {
+                        // a second click keeps the note, as VS Code's
+                        // double click in the explorer does
+                        this.open_note_new_tab(item.full_path.clone(), window, cx);
+                    } else {
+                        this.open_note_preview(item.full_path.clone(), window, cx);
+                    }
+                    cx.notify();
+                })
+            })
+            .on_mouse_down(MouseButton::Middle, {
+                let path = item.full_path.clone();
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.tree_cursor = Some(path.clone());
+                    this.open_note_new_tab(path.clone(), window, cx);
+                })
+            })
+            .child(icon(
+                "icons/icon-note.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+            .child(
+                div()
+                    .debug_selector(move || name_selector.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_name()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(item.name.clone()),
+            )
+            .when(unsaved, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(theme::CHANGES),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(age),
+            )
+            .when(pinned, |row| {
+                row.child(
+                    div()
+                        .id(("note-pin", index as u64))
+                        .debug_selector(move || pin_selector.clone())
+                        .a11y_button("Unpin note")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .p_0p5()
+                        .hover(|s| s.bg(theme::panel()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_pin(&pin_path, cx);
+                        }))
+                        .child(icon(
+                            "icons/icon-star-filled.svg",
+                            px(theme::icon_tiny()),
+                            theme::accent_ink(),
+                        )),
+                )
+            })
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// The row's trailing verb: the row menu, quiet until hovered.
+    pub(super) fn row_actions(
+        &self,
+        item: &notes_core::NotesTreeItem,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let action_selector = format!("note-actions-{}", item.name);
+        div()
+            .id(("note-actions", index as u64))
+            .debug_selector(move || action_selector.clone())
+            .a11y_button("Note actions")
+            .cursor_pointer()
+            .flex_shrink_0()
+            .ml_1()
+            .rounded(px(6.))
+            .p_0p5()
+            .opacity(0.55)
+            .hover(|style| style.bg(theme::raised()).opacity(1.))
+            .on_mouse_down(MouseButton::Left, {
+                let path = item.full_path.clone();
+                let is_folder = item.is_folder;
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_row_menu(path.clone(), is_folder, event.position, cx);
+                    cx.stop_propagation();
+                })
+            })
+            .child(icon(
+                "icons/icon-more.svg",
+                px(theme::icon_tiny()),
+                theme::text_faint(),
+            ))
+            .into_any_element()
+    }
+
+    /// The virtualized tree: `uniform_list` renders only the rows the viewport
+    /// shows, so a large store costs the same as a small one.
+    pub(super) fn render_tree_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut rows = Vec::new();
+        let tree = self.tree.clone();
+        self.visible_tree_rows(&tree, 0, &mut rows);
+        // the editor's own handle: comparing a row's unsaved dot needs the
+        // text, and a clone here is a refcount bump, not a copy
+        let editor_text = self.editor.read(cx).value();
+        let count = rows.len();
+        uniform_list(
+            SharedString::from("notes-tree-rows"),
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                range
+                    .map(|index| {
+                        let (item, depth) = &rows[index];
+                        this.render_tree_row(item, *depth, index, &editor_text, cx)
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.tree_scroll)
+        // the tree is the inner scrollable of the list pane: when a wheel
+        // event moves it, it is consumed here, so nothing outside — today or
+        // after a later restack — reacts to the same event
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+            let handle = this.tree_scroll.0.borrow().base_handle.clone();
+            // a `gpui::list` turns a line delta into pixels with 20, not the
+            // window's line height; the edge test needs the same basis
+            let delta = event.delta.pixel_delta(px(20.)).y;
+            warpui_kit_core::scroll::consume_wheel_by(&handle, delta, cx);
+        }))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .debug_selector(|| "notes-tree-rows".into())
+        .into_any_element()
+    }
+}

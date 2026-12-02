@@ -1,0 +1,441 @@
+//! The store in the window: the tree walk, the disk poll, the autosave, and
+//! its conflict handling.
+
+use crate::notes_store as notes_core;
+use gpui::{Context, Window};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::util::{collect_folder_counts, collect_tree_paths, same_tree};
+use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
+
+impl NotesPage {
+    pub(super) fn notes_root(&self) -> Option<PathBuf> {
+        // the pinned scope decides — repo-scoped when launch or the up button
+        // set one, whole-store otherwise
+        match &self.notes_scope {
+            Some(repo) => Some(notes_core::repo_notes_root(&self.store_root, repo)),
+            None => Some(self.store_root.clone()),
+        }
+    }
+
+    /// Expands the tree folders down to `path`, so a note reached without the
+    /// tree (a launch argument, a link) still shows where it lives.
+    pub(super) fn expand_to(&mut self, path: &Path) {
+        let root = self.notes_root();
+        for parent in path.ancestors().skip(1) {
+            if let Some(root) = &root
+                && parent.starts_with(root)
+            {
+                self.expanded.insert(parent.to_path_buf());
+            }
+            if parent.parent().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Stores the tree's expanded folders in the prefs, relative to the store
+    /// root so a moved store keeps them.
+    pub(super) fn remember_expanded(&mut self) {
+        self.prefs.expanded = self
+            .expanded
+            .iter()
+            .filter_map(|path| path.strip_prefix(&self.store_root).ok())
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .collect();
+        self.prefs.save();
+    }
+
+    pub(super) fn reload_tree(&mut self) {
+        if let Some(root) = self.notes_root() {
+            // keyed by PathBuf: to_str() collapses non-UTF-8 roots to "" and
+            // would re-walk the tree every frame
+            if self.tree_loaded_for.as_ref() != Some(&root) {
+                let tree = notes_core::load_tree(&root);
+                self.adopt_tree(root, tree);
+            }
+        } else {
+            self.adopt_tree_empty();
+        }
+    }
+
+    /// Installs a freshly walked tree: the rows, the flat note paths the head
+    /// counts without re-walking, and the wikilink names the editor needs.
+    pub(super) fn adopt_tree(&mut self, root: PathBuf, tree: Vec<Arc<notes_core::NotesTreeItem>>) {
+        let mut paths = Vec::new();
+        collect_tree_paths(&tree, &mut paths);
+        let mut folder_counts = HashMap::new();
+        collect_folder_counts(&tree, &mut folder_counts);
+        self.tree = Arc::new(tree);
+        self.note_paths = Arc::new(paths);
+        self.folder_counts = Arc::new(folder_counts);
+        self.tree_loaded_for = Some(root);
+        self.note_names_stale = true;
+    }
+
+    pub(super) fn adopt_tree_empty(&mut self) {
+        self.tree = Arc::new(Vec::new());
+        self.note_paths = Arc::new(Vec::new());
+        self.folder_counts = Arc::new(HashMap::new());
+        self.tree_loaded_for = None;
+        self.note_names_stale = true;
+    }
+
+    /// Reloads the tree after a create or delete, whatever the scope.
+    pub(super) fn refresh_tree(&mut self, root: &Path) {
+        self.adopt_tree(root.to_path_buf(), notes_core::load_tree(root));
+    }
+
+    /// Re-reads the tree and reconciles the open note with the disk. Called by
+    /// the titlebar refresh button and by window activation, so a note another
+    /// app created or removed never waits for a scope change. A clean buffer
+    /// follows the disk; a dirty one becomes a conflict instead of being
+    /// overwritten by the next autosave.
+    ///
+    /// The walk itself runs on the background executor: a store of thousands
+    /// of notes costs a full `read_dir` tree, and paying it inside a frame is
+    /// a visible hitch on every activation. The window's own work stays here
+    /// (this rev does not service cross-thread channel wakeups on foreground
+    /// tasks, so a `spawn_in` that needs the window is not an option): the
+    /// walked tree lands on a later frame, and the reconcile of the open note
+    /// runs against the tree already in hand.
+    pub(crate) fn refresh_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_from_disk_inner(window, cx, false);
+    }
+
+    /// The poll's entry: the same reconcile as activation and the refresh
+    /// button, but quiet — a store that did not change must not repaint, and
+    /// a note that did not change must not re-read. A file another program
+    /// writes appears within one poll interval without the user leaving and
+    /// coming back to the window.
+    ///
+    /// A dirty buffer still becomes a conflict here: the external write is
+    /// real whether the user saw it, and the alternative is autosave
+    /// overwriting it a second later.
+    pub(super) fn poll_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the file dialog (or any modal card) is not a moment to swap the
+        // tree under the pointer
+        if self.prompt.is_some()
+            || self.palette_open
+            || self.trash_open
+            || self.recovery_open
+            || self.shortcut_open
+            || self.search_results_open
+        {
+            return;
+        }
+        // a save this debounce still owes the disk must land first, or the
+        // poll reads our own pending write as someone else's edit
+        if self.save_pending(cx) {
+            return;
+        }
+        self.refresh_from_disk_inner(window, cx, true);
+    }
+
+    /// Whether the autosave debounce still owes the disk a write: the buffer
+    /// differs from what was last read or written, so the idle second has not
+    /// run yet. Reconcile must wait for that write — reading our own pending
+    /// edit back as someone else's would raise a conflict over a keystroke.
+    pub(super) fn save_pending(&self, cx: &Context<Self>) -> bool {
+        if self.conflict || self.open_note.is_none() {
+            return false;
+        }
+        self.editor.read(cx).value().as_ref() != self.saved_text.as_str()
+    }
+
+    pub(super) fn refresh_from_disk_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        quiet: bool,
+    ) {
+        let Some(root) = self.notes_root() else {
+            return;
+        };
+        self.refresh_generation += 1;
+        let generation = self.refresh_generation;
+        let walk_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { notes_core::load_tree(&walk_root) })
+                .await;
+            let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                if this.refresh_generation == generation {
+                    // the scope can have moved while the walk ran; a tree
+                    // walked for another root is not installed
+                    let scoped = this.notes_root().as_ref() == Some(&root);
+                    // a quiet poll installs only a tree that actually moved:
+                    // the walked names, folders and stamps are what the rows
+                    // draw, so an unchanged store must not repaint
+                    if scoped && (!quiet || !same_tree(&this.tree, &tree)) {
+                        this.adopt_tree(root, tree);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+
+        let Some(path) = self.open_note.clone() else {
+            if !quiet {
+                self.set_note_window_title(window);
+                cx.notify();
+            }
+            return;
+        };
+        let disk = notes_core::note_meta(&path);
+        let clean = !self.conflict
+            && !self.conflicts.contains(&path)
+            && self.editor.read(cx).value().as_ref() == self.saved_text.as_str();
+        // what a quiet poll is allowed to repaint for
+        let mut reloaded = false;
+        let mut became_conflict = false;
+        match (disk, self.saved_meta) {
+            (None, _) => {
+                if !self.conflict {
+                    self.conflict = true;
+                    became_conflict = true;
+                    self.conflicts.insert(path.clone());
+                    self.notice(
+                        cx,
+                        NoticeKind::Error,
+                        &format!("{} was deleted on disk", path.display()),
+                    );
+                }
+            }
+            (Some(meta), saved) if Some(meta) != saved => {
+                if clean {
+                    match notes_core::read_note(&path) {
+                        Ok(text) => {
+                            self.saved_text = text.clone();
+                            self.saved_meta = Some(meta);
+                            self.dirty.remove(&path);
+                            self.conflicts.remove(&path);
+                            self.conflict = false;
+                            self.editor
+                                .update(cx, |state, cx| state.set_value(text, window, cx));
+                            reloaded = true;
+                            self.notice(cx, NoticeKind::Info, "note reloaded from disk");
+                        }
+                        Err(err) => self.notice(
+                            cx,
+                            NoticeKind::Error,
+                            &format!("cannot reload {}: {err}", path.display()),
+                        ),
+                    }
+                } else if !self.conflict {
+                    self.conflict = true;
+                    became_conflict = true;
+                    self.conflicts.insert(path.clone());
+                    self.notice(
+                        cx,
+                        NoticeKind::Error,
+                        &format!(
+                            "{} changed on disk; the unsaved buffer was kept",
+                            path.display()
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+        self.sync_active_tab();
+        // a quiet poll repaints only on a real change: the tree moved, the
+        // open note reloaded, or a conflict started
+        if !quiet || reloaded || became_conflict {
+            self.set_note_window_title(window);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn schedule_store_path(&mut self, cx: &mut Context<Self>) {
+        if self.store_pinned {
+            return;
+        }
+        self.store_path_generation += 1;
+        let generation = self.store_path_generation;
+        let requested = resolve_store_path(self.store_path_input.read(cx).value().trim());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                if this.store_path_generation == generation {
+                    this.store_path_pending = Some(requested);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_store_path(
+        &mut self,
+        requested: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if requested == self.store_root {
+            return;
+        }
+        if let Err(err) = std::fs::create_dir_all(&requested) {
+            let current = self.store_root.display().to_string();
+            self.store_path_input
+                .update(cx, |field, cx| field.set_value(current, window, cx));
+            self.notice(
+                cx,
+                NoticeKind::Error,
+                &format!("cannot use that store: {err}"),
+            );
+            return;
+        }
+        self.flush_saves(cx);
+        self.store_root = requested.clone();
+        self.notes_scope = None;
+        self.prefs.notes_scope = None;
+        self.prefs.store_path = Some(requested.display().to_string());
+        self.prefs.open_note = None;
+        self.prefs
+            .recent
+            .retain(|relative| requested.join(relative).is_file());
+        self.prefs
+            .pinned
+            .retain(|relative| requested.join(relative).is_file());
+        // the remembered folders belong to the store being left behind: saved
+        // after the clear below, they would rejoin onto the new root
+        self.prefs.expanded.clear();
+        self.prefs.save();
+        self.open_tabs.clear();
+        self.active_tab = 0;
+        self.tab_menu = None;
+        self.history.clear();
+        self.history_index = 0;
+        self.open_note = None;
+        self.saved_text.clear();
+        self.saved_meta = None;
+        self.conflict = false;
+        self.dirty.clear();
+        self.conflicts.clear();
+        self.tree_cursor = None;
+        self.expanded.clear();
+        self.adopt_tree_empty();
+        self.search_hits.clear();
+        self.search_capped = false;
+        self.search
+            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
+        self.search_results_open = false;
+        self.palette_open = false;
+        self.trash_open = false;
+        self.recovery_open = false;
+        self.recovery_preview = None;
+        self.trash_empty_armed = false;
+        self.close_shortcuts(window, cx);
+        self.context_open = false;
+        self.find_open = false;
+        self.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
+        let display = requested.display().to_string();
+        self.store_path_input
+            .update(cx, |field, cx| field.set_value(display, window, cx));
+        self.refresh_tree(&requested);
+        self.set_note_window_title(window);
+        self.notice(cx, NoticeKind::Info, "notes store changed");
+        cx.notify();
+    }
+
+    /// Writes the open note now. The autosave debounce calls this a second
+    /// after the last edit; Ctrl+S (kept for muscle memory) calls it at once.
+    /// An already-saved buffer is not rewritten, and a buffer whose file
+    /// changed on disk is parked for Reload / Overwrite instead (audit A1).
+    pub(super) fn save_current(&mut self, cx: &mut Context<Self>) {
+        if self.conflict {
+            return;
+        }
+        if !self.is_dirty(cx) {
+            return;
+        }
+        let Some(path) = self.open_note.clone() else {
+            return;
+        };
+        let text = self.editor.read(cx).value().to_string();
+        match Self::write_checked(&path, &text, self.saved_meta) {
+            Ok(true) => {
+                self.adopt_saved(&path, text);
+                tracing::info!("saved {}", path.display());
+            }
+            Ok(false) => {
+                self.park_conflict(path.clone(), text);
+                self.notice(
+                    cx,
+                    NoticeKind::Error,
+                    &format!(
+                        "{} changed on disk; choose Reload or Overwrite",
+                        path.display()
+                    ),
+                );
+            }
+            Err(err) => self.notice(cx, NoticeKind::Error, &format!("note save failed: {err}")),
+        }
+        self.sync_active_tab();
+        cx.notify();
+    }
+
+    /// Re-arms the autosave: the editor's Change event bumps the epoch, and
+    /// only the task from the last edit still holding it writes the note —
+    /// a burst of typing saves once, a second after it stops. `set_value`
+    /// emits Change too, but an untouched buffer has nothing to write.
+    pub(super) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // an unresolved conflict pauses autosave until the user picks a side
+        if self.conflict || !self.is_dirty(cx) {
+            return;
+        }
+        self.save_epoch += 1;
+        let epoch = self.save_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_epoch == epoch {
+                    this.save_current(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Writes every unsaved buffer now: the open note's, then any parked by
+    /// an earlier failed save. A conflicted buffer goes to a recovery copy,
+    /// never over the note it no longer matches. The close button and app
+    /// quit call this, so the debounce never eats an edit.
+    pub(super) fn flush_saves(&mut self, cx: &mut Context<Self>) {
+        let open = self.open_note.clone();
+        if let Some(path) = open.clone() {
+            let text = self.editor.read(cx).value().to_string();
+            if self.conflict || self.conflicts.contains(&path) {
+                Self::park_recovery(&path, &text);
+            } else if text != self.saved_text {
+                // the quit flush is a write like any other: an external edit
+                // that landed since the last autosave must not be clobbered
+                match Self::write_checked(&path, &text, self.saved_meta) {
+                    Ok(true) => tracing::info!("saved {}", path.display()),
+                    Ok(false) => Self::park_recovery(&path, &text),
+                    Err(err) => tracing::warn!("could not save {} on exit: {err}", path.display()),
+                }
+            }
+        }
+        for (path, text) in std::mem::take(&mut self.dirty) {
+            if open.as_ref() == Some(&path) {
+                // the open note (and its conflict copy) was handled above
+                continue;
+            }
+            if self.conflicts.contains(&path) {
+                Self::park_recovery(&path, &text);
+            } else if let Err(err) = notes_core::write_note(&path, &text) {
+                tracing::warn!("could not save {} on exit: {err}", path.display());
+            }
+        }
+        self.sync_active_tab();
+    }
+}
