@@ -5815,3 +5815,91 @@ fn the_resting_card_footer_names_the_way_to_the_rest(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The quick-open rows must not be drawn on top of each other.
+///
+/// A `uniform_list` lays every row out into one measured height, and the row
+/// holds two `StyledText` lines whose natural height is larger than their font
+/// size. The first cut of the typed list sized the row at 40 px and the rows
+/// overlapped — visible in a capture as one title drawn over the next row's
+/// path — while every probe still passed, because none of them measured a row.
+/// This one does: the drawn row boxes must stack without intersecting.
+#[gpui::test]
+fn quick_open_rows_do_not_overlap(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-rows");
+    // a store wide enough to fill the card, then a query that matches it all
+    for index in 0..20 {
+        std::fs::write(
+            home.join(format!("notes/projects/alpha/row-{index:02}.md")),
+            format!("# Row {index}\n\nbody {index}\n"),
+        )
+        .unwrap();
+    }
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-p");
+    draw(cx);
+    // a query wide enough to fill the card, so several rows are laid out
+    let input = page.read_with(cx, |page, _| page.palette_input_handle().clone());
+    cx.update(|window, cx| {
+        input.update(cx, |field, cx| {
+            field.set_value("row".to_string(), window, cx)
+        });
+    });
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+
+    // The row's own box is placed by the list; what overflowed was the two
+    // text lines inside it — the path of one row sat under the title of the
+    // next. So measure the lines: each title over its own path, and the pair
+    // contained by the row that owns them.
+    let mut rows = 0;
+    for index in 0..6usize {
+        let row: &'static str = Box::leak(format!("palette-row-{index}").into_boxed_str());
+        let title: &'static str = Box::leak(format!("palette-row-title-{index}").into_boxed_str());
+        let path: &'static str =
+            Box::leak(format!("palette-row-relative-{index}").into_boxed_str());
+        let (Some(row), Some(title), Some(path)) =
+            (bounds(cx, row), bounds(cx, title), bounds(cx, path))
+        else {
+            break;
+        };
+        rows += 1;
+        assert!(
+            title.origin.y + title.size.height <= path.origin.y + px(0.5),
+            "row {index}: the path line starts above the title's foot"
+        );
+        assert!(
+            path.origin.y + path.size.height <= row.origin.y + row.size.height + px(0.5),
+            "row {index}: its text is {} tall inside a {} row — the overflow lands on the next row",
+            (path.origin.y + path.size.height) - title.origin.y,
+            row.size.height
+        );
+    }
+    assert!(rows > 2, "the card drew {rows} row(s) to measure");
+
+    let _ = std::fs::remove_dir_all(&home);
+}

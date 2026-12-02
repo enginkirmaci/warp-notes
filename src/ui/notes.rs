@@ -164,9 +164,25 @@ const PALETTE_RESTING_ROWS: usize = 12;
 /// match and scrolls; the selection keeps its row in view.
 const PALETTE_VISIBLE_ROWS: usize = 10;
 
-/// One quick-open row: the title over its store-relative path, two fixed lines
-/// so `uniform_list` can size the whole list from one measured row.
-const PALETTE_ROW_HEIGHT: f32 = 40.;
+/// One quick-open row: the title over its store-relative path, two lines, so
+/// `uniform_list` can size the whole list from one measured row.
+///
+/// Every row is laid out into exactly this height. The text style carries no
+/// explicit line height, so a `StyledText` measures taller than its font size
+/// (ascent + descent + leading); the padding has to cover that difference or
+/// the rows overlap — the title of one drawn over the path of the next.
+/// `PALETTE_ROW_PAD` is the slack that keeps the two lines inside the row.
+const PALETTE_ROW_PAD: f32 = 14.;
+
+/// The quick-open row's height: both text lines at their natural leading plus
+/// the slack above. `scaled` so it follows the app's text-size setting.
+pub fn palette_row_height() -> f32 {
+    theme::scaled(
+        warpui_kit_core::fonts::font_body() * 1.6
+            + warpui_kit_core::fonts::font_meta() * 1.6
+            + PALETTE_ROW_PAD,
+    )
+}
 
 /// The popup head's shorter form: the popup is one line wide, and its head
 /// already carries the hit count.
@@ -5926,7 +5942,7 @@ impl NotesPage {
                 }),
             )
             .track_scroll(&self.palette_scroll)
-            .h(px(theme::scaled(PALETTE_ROW_HEIGHT) * visible as f32))
+            .h(px(palette_row_height() * visible as f32))
             .flex_shrink_0()
             .debug_selector(|| "palette-rows".into())
             .into_any_element()
@@ -6004,9 +6020,7 @@ impl NotesPage {
                 div()
                     .id("palette-list-box")
                     .debug_selector(|| "palette-list".into())
-                    .max_h(px(
-                        theme::scaled(PALETTE_ROW_HEIGHT) * PALETTE_VISIBLE_ROWS as f32
-                    ))
+                    .max_h(px(palette_row_height() * PALETTE_VISIBLE_ROWS as f32))
                     .child(list),
             )
             .child(
@@ -6082,7 +6096,7 @@ impl NotesPage {
             .relative()
             .rounded(px(6.))
             .px_2()
-            .h(px(theme::scaled(PALETTE_ROW_HEIGHT)))
+            .h(px(palette_row_height()))
             .flex()
             .flex_col()
             .justify_center()
