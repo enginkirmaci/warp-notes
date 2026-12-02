@@ -39,7 +39,14 @@ needs the usual Wayland/Vulkan development packages.
   `Ctrl+Z` puts the old targets back), and the toast counts them.
 - **Trash with Undo**: moving a note or folder to Trash is one action with an
   Undo toast. Entries stay for 30 days, and there is no permanent delete
-  outside Empty Trash.
+  outside Empty Trash — which asks before it empties, and can be undone after.
+- **Templates and the daily note**: `New from template…` in the `+` menu fills
+  a new note from `<store>/.warp-notes/templates/*.md`, and `Today's note`
+  opens (or creates) `<scope>/journal/YYYY-MM-DD.md` — never rewriting a day
+  you already wrote into.
+- **Your parked text is reachable**: a note that conflicted leaves the buffer
+  in the app's own recovery folder, and Settings → Recovered buffers lists
+  what is there, with a read-only preview so you can copy it back.
 - **Keyboard-first**: `Ctrl+Shift+E` focuses the tree, `Ctrl+P` quick-opens any
   note (every match, not a short list), `Ctrl+Shift+K` jumps to the search
   field from anywhere — including the editor, where plain `Ctrl+K` is the
