@@ -33,7 +33,10 @@ needs the usual Wayland/Vulkan development packages.
   from their add strips, and images sit inside sentences.
 - **A folder and file tree** with capped full-text search and dirty-buffer-safe
   navigation. A row's action menu renames, moves, duplicates, creates folders
-  and copies store-relative paths.
+  and copies store-relative paths. A rename keeps `[[wikilinks]]` in step: the
+  links that named the old stem are rewritten across the open scope, through
+  the editor where the buffer is open (so an unsaved note keeps its text and
+  `Ctrl+Z` puts the old targets back), and the toast counts them.
 - **Trash with Undo**: moving a note or folder to Trash is one action with an
   Undo toast. Entries stay for 30 days, and there is no permanent delete
   outside Empty Trash.

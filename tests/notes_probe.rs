@@ -6102,3 +6102,250 @@ fn todays_note_creates_then_reopens(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+/// D7's follow-up: a rename rewrites the `[[wikilinks]]` that named the old
+/// stem, in every note of the scope, and says how many it moved. The three
+/// spellings prove the splice touches the target only: a bare link, an alias
+/// and a heading suffix all point at the new name, and the rest of the
+/// sentence is byte-identical.
+#[gpui::test]
+fn rename_rewrites_the_wikilinks_that_named_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-link-rename");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("alpha.md"), "# Alpha\n\nits own note\n").unwrap();
+    std::fs::write(
+        alpha.join("beta.md"),
+        "See [[alpha]] and [[alpha|the first]] and [[alpha#Notes]].\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-alpha.md");
+    click_str(cx, "note-actions-alpha.md");
+    click(cx, "notes-menu-rename");
+    set_prompt(cx, &page, "gamma");
+    click(cx, "notes-prompt-confirm");
+
+    let beta = std::fs::read_to_string(alpha.join("beta.md")).unwrap();
+    assert_eq!(
+        beta, "See [[gamma]] and [[gamma|the first]] and [[gamma#Notes]].\n",
+        "the target moved, the alias and the heading stayed"
+    );
+    assert!(
+        alpha.join("gamma.md").exists() && !alpha.join("alpha.md").exists(),
+        "the rename itself landed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(alpha.join("gamma.md")).unwrap(),
+        "# Alpha\n\nits own note\n",
+        "the renamed note's own text is untouched"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe()),
+        Some("note renamed · 3 links updated".to_string()),
+        "the toast counts what it moved"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.note_paths_for_probe()
+                .iter()
+                .filter(|path| path.file_name().is_some_and(|name| name == "beta.md"))
+                .count(),
+            1,
+            "beta.md is still one note in the tree"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A rename never reloads the open buffer: the links in it change as one
+/// editor edit, so the unsaved text survives and `Ctrl+Z` takes the old
+/// targets back. A blind disk write would lose the buffer and its history.
+#[gpui::test]
+fn rename_keeps_a_dirty_buffer_and_its_undo(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-link-dirty");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("alpha.md"), "# Alpha\n").unwrap();
+    std::fs::write(alpha.join("beta.md"), "<- [[alpha]] and more.\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // open beta and type into it: the buffer is dirty before the rename
+    click(cx, "note-item-beta.md");
+    let live = bounds(cx, "notes-live").expect("the live editor renders");
+    cx.simulate_click(
+        Point::new(
+            live.origin.x + live.size.width / 2.,
+            live.origin.y + live.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-end");
+    cx.simulate_input("draft");
+    cx.run_until_parked();
+    let typed = page.read_with(cx, |page, cx| page.editor_value(cx));
+    assert!(typed.contains("draft"), "the probe typed into the buffer");
+
+    click_str(cx, "note-actions-alpha.md");
+    click(cx, "notes-menu-rename");
+    set_prompt(cx, &page, "gamma");
+    click(cx, "notes-prompt-confirm");
+
+    let renamed = page.read_with(cx, |page, cx| page.editor_value(cx));
+    assert!(
+        renamed.contains("[[gamma]]"),
+        "the dirty buffer followed the rename: {renamed:?}"
+    );
+    assert!(
+        renamed.contains("draft"),
+        "and kept the unsaved text: {renamed:?}"
+    );
+    // the edit went through the editor, so one undo puts the old target back;
+    // the rename prompt handed the keys back to the list, so take the editor
+    // again first
+    let live = bounds(cx, "notes-live").expect("the live editor renders");
+    cx.simulate_click(
+        Point::new(
+            live.origin.x + live.size.width / 2.,
+            live.origin.y + live.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    let undone = page.read_with(cx, |page, cx| page.editor_value(cx));
+    assert!(
+        undone.contains("[[alpha]]") && !undone.contains("[[gamma]]"),
+        "Ctrl+Z restored the original link: {undone:?}"
+    );
+    assert!(
+        undone.contains("draft"),
+        "and left the rest of the buffer alone: {undone:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The pass only owns links that resolved before the rename: a target that
+/// already named no note is someone else's typo, not this rename's edge.
+#[gpui::test]
+fn a_link_that_already_fails_to_resolve_is_left_alone(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-link-missing");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("alpha.md"), "# Alpha\n").unwrap();
+    std::fs::write(alpha.join("beta.md"), "[[missing]] then [[alpha]]\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click_str(cx, "note-actions-alpha.md");
+    click(cx, "notes-menu-rename");
+    set_prompt(cx, &page, "gamma");
+    click(cx, "notes-prompt-confirm");
+
+    assert_eq!(
+        std::fs::read_to_string(alpha.join("beta.md")).unwrap(),
+        "[[missing]] then [[gamma]]\n",
+        "the broken link is untouched, the resolved one moved"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe()),
+        Some("note renamed · 1 link updated".to_string()),
+        "only the link that resolved counts"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The folder case shares the same pass: renaming a folder moves the links
+/// that start with its path, keeps the heading suffix, and leaves a link that
+/// leads with some other folder alone.
+#[gpui::test]
+fn a_folder_rename_moves_the_links_under_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-link-folder");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::create_dir_all(alpha.join("plans")).unwrap();
+    std::fs::write(alpha.join("plans/roadmap.md"), "# Roadmap\n").unwrap();
+    std::fs::write(
+        alpha.join("beta.md"),
+        "[[plans/roadmap]] and [[alpha/plans/roadmap#Goals]]\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // collapse nothing: the folder band is drawn even when closed
+    click_str(cx, "note-actions-plans");
+    click(cx, "notes-menu-rename");
+    set_prompt(cx, &page, "roadmaps");
+    click(cx, "notes-prompt-confirm");
+
+    let beta = std::fs::read_to_string(alpha.join("beta.md")).unwrap();
+    assert_eq!(
+        beta, "[[roadmaps/roadmap]] and [[alpha/plans/roadmap#Goals]]\n",
+        "the link that led with the folder moved; the heading stayed and a \
+         link that leads elsewhere is not this folder's"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe()),
+        Some("folder renamed · 1 link updated".to_string()),
+        "the toast says folder and counts the moved link"
+    );
+    assert!(alpha.join("roadmaps/roadmap.md").exists());
+
+    let _ = std::fs::remove_dir_all(&home);
+}

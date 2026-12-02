@@ -3213,23 +3213,137 @@ impl NotesPage {
                     self.refresh_tree(&scope);
                 } else {
                     self.after_path_change(&prompt.target, &new_path, window, cx);
-                    if prompt.kind == PromptKind::Rename {
-                        self.refresh_tree(&scope);
-                    }
                 }
-                self.notice(
-                    cx,
-                    NoticeKind::Info,
-                    match prompt.kind {
-                        PromptKind::Rename => "note renamed",
-                        PromptKind::NewFolder => "folder created",
-                        PromptKind::MoveTo => "note moved",
-                    },
-                );
+                // the link pass runs after the path is adopted: the open
+                // note's buffer must be written through its *new* path, or a
+                // rename of the open note would resurrect the old file
+                let links = if prompt.kind == PromptKind::Rename {
+                    self.refresh_tree(&scope);
+                    self.rewrite_links_in_scope(&scope, &prompt.target, &new_path, window, cx)
+                } else {
+                    LinkRewrite::default()
+                };
+                let open_moved = self.open_note.as_deref() == Some(new_path.as_path());
+                let toast = match prompt.kind {
+                    PromptKind::Rename => {
+                        // the old path is gone: the new one's kind is the
+                        // entry's, and a folder may be named `x.md`
+                        let noun = if new_path.is_dir() { "folder" } else { "note" };
+                        let kept = if links.skipped > 0 {
+                            format!(
+                                " · {} unsaved {} skipped",
+                                links.skipped,
+                                note_word(links.skipped)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        // a panel whose open note moved (or whose links
+                        // changed under it) re-walks: it listed the old edges
+                        if links.updated > 0 || open_moved {
+                            self.refresh_backlinks(cx);
+                        }
+                        format!(
+                            "{noun} renamed · {} {} updated{kept}",
+                            links.updated,
+                            link_word(links.updated),
+                        )
+                    }
+                    PromptKind::NewFolder => "folder created".to_string(),
+                    PromptKind::MoveTo => "note moved".to_string(),
+                };
+                self.notice(cx, NoticeKind::Info, &toast);
             }
             Err(err) => self.notice(cx, NoticeKind::Error, &err.to_string()),
         }
         cx.notify();
+    }
+
+    /// Rewrites every `[[wikilink]]` the renamed entry owned, across the scope
+    /// it was renamed in: the open buffer through the editor (one undoable
+    /// edit, so Ctrl+Z brings the old targets back), every other note on disk
+    /// — but never over a dirty or conflicted buffer, which is parked until
+    /// its own save decides. Mirrors `backlinks_for`'s walk, so the hidden app
+    /// folder stays out and the count matches what the Links panel lost.
+    fn rewrite_links_in_scope(
+        &mut self,
+        scope: &Path,
+        old: &Path,
+        new: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LinkRewrite {
+        let mut done = LinkRewrite::default();
+        // `new` exists, so its kind is the entry's kind: the old path is gone
+        let is_folder = new.is_dir();
+        let (Some(old_key), Some(new_key)) = (
+            link_stem(scope, old, is_folder),
+            link_stem(scope, new, is_folder),
+        ) else {
+            return done;
+        };
+        let mut paths = Vec::new();
+        collect_note_paths(&notes_core::load_tree(scope), &mut paths);
+        let mut stems = HashSet::new();
+        for path in &paths {
+            if let Some(name) = path.file_name() {
+                stems.insert(note_key(&name.to_string_lossy()));
+            }
+        }
+        // the renamed note still answers to its old name in this walk: the
+        // tree on disk already says `new`, and its old links must resolve
+        if let Some(name) = old.file_name() {
+            stems.insert(note_key(&name.to_string_lossy()));
+        }
+
+        for path in paths {
+            let open = self.open_note.as_deref() == Some(path.as_path());
+            if open {
+                // a conflicted buffer is never written over: its own Reload /
+                // Overwrite decides, and the toast says the links wait
+                if self.conflict {
+                    done.skipped += 1;
+                    continue;
+                }
+                let text = self.editor.read(cx).value().to_string();
+                let edits = link_edits(&text, &old_key, &new_key, is_folder, &stems);
+                if edits.is_empty() {
+                    continue;
+                }
+                done.updated += edits.len();
+                let rewritten = splice_links(&text, &edits);
+                let caret = map_caret(self.editor.read(cx).selected_range().end, &edits);
+                self.editor.update(cx, |state, cx| {
+                    // replace_all keeps the undo stack, unlike set_value
+                    state.replace_all(rewritten.as_str(), window, cx);
+                    state.set_selected_range(caret..caret, cx);
+                });
+                // the edit is now the buffer, so the normal save path writes
+                // it — the disk never learns the new targets from a blind
+                // write, and Ctrl+Z still reaches the old text
+                self.save_current(cx);
+                continue;
+            }
+            if self.dirty.contains_key(&path) || self.conflicts.contains(&path) {
+                done.skipped += 1;
+                continue;
+            }
+            let Ok(text) = notes_core::read_note(&path) else {
+                continue;
+            };
+            let (rewritten, count) =
+                rewrite_links_in_text(&text, &old_key, &new_key, is_folder, &stems);
+            if count == 0 {
+                continue;
+            }
+            match notes_core::write_note(&path, &rewritten) {
+                Ok(()) => done.updated += count,
+                Err(err) => {
+                    tracing::warn!("could not rewrite the links in {}: {err}", path.display())
+                }
+            }
+        }
+        done
     }
 
     fn after_path_change(
@@ -3434,6 +3548,12 @@ impl NotesPage {
     pub fn is_dirty(&self, cx: &gpui::App) -> bool {
         self.open_note.is_some()
             && self.editor.read(cx).value().as_ref() != self.saved_text.as_str()
+    }
+
+    /// The toast's text — for headless probes (the row verbs word it).
+    #[doc(hidden)]
+    pub fn notice_text_for_probe(&self) -> Option<String> {
+        self.notice.as_ref().map(|notice| notice.text.clone())
     }
 
     /// The search field — for headless probes (typing a term).
@@ -3839,6 +3959,207 @@ fn collect_tree_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<Pa
 /// The count's noun: "1 note", "7 notes".
 fn note_word(count: usize) -> &'static str {
     if count == 1 { "note" } else { "notes" }
+}
+
+/// The count's noun for the rename toast: "1 link", "3 links".
+fn link_word(count: usize) -> &'static str {
+    if count == 1 { "link" } else { "links" }
+}
+
+/// The name a rename gives an entry, as a link spells it: scope-relative, `/`
+/// separated, and without the `.md` a link leaves optional. The rename itself
+/// refuses a path outside the scope, and so does this. `is_folder` is the
+/// entry's kind rather than `path.is_dir()`: the old path is gone by the time
+/// the link pass runs, and a folder is free to be named `x.md`.
+fn link_stem(scope: &Path, path: &Path, is_folder: bool) -> Option<String> {
+    let relative = path.strip_prefix(scope).ok()?.to_string_lossy();
+    let text = relative.replace('\\', "/");
+    if is_folder {
+        return Some(text);
+    }
+    let stem = text
+        .rsplit_once('/')
+        .map_or(text.as_str(), |(_, name)| name);
+    let stem = stem
+        .strip_suffix(".md")
+        .or_else(|| stem.strip_suffix(".MD"))
+        .unwrap_or(stem);
+    Some(match text.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{stem}"),
+        None => stem.to_string(),
+    })
+}
+
+/// What a rename's link pass changed.
+#[derive(Clone, Copy, Debug, Default)]
+struct LinkRewrite {
+    updated: usize,
+    skipped: usize,
+}
+
+/// A `[[wikilink]]` target split into the note part and the `#heading`/
+/// `^block` suffix, which a rewrite must leave alone.
+fn split_link_suffix(target: &str) -> (&str, &str) {
+    match target.find(['#', '^']) {
+        Some(at) => target.split_at(at),
+        None => (target, ""),
+    }
+}
+
+/// One `[[wikilink]]` target rewritten for a rename, or `None` when the link is
+/// not about the renamed entry — including a link that already fails to
+/// resolve, which is left alone.
+///
+/// `old` and `new` are scope-relative with `/` separators and no `.md`;
+/// `stems` holds every note name of the scope (`note_key`), which is how the
+/// editor decides that a link resolves (folders ignored). A note's link keeps
+/// its folder part and changes only the trailing stem; a folder's link has the
+/// run that named the folder swapped, wherever the author wrote it from.
+fn retarget_link(
+    target: &str,
+    old: &str,
+    new: &str,
+    is_folder: bool,
+    stems: &HashSet<String>,
+) -> Option<String> {
+    let (note_part, suffix) = split_link_suffix(target);
+    // a space the author left before the `#`/`^` is part of their sentence and
+    // comes back untouched
+    let path = note_part.trim_end();
+    let gap = &note_part[path.len()..];
+    if path.is_empty() {
+        return None;
+    }
+    // `.md` is optional in a link, but a rewrite keeps it when it was written
+    let ext = if path.to_ascii_lowercase().ends_with(".md") {
+        &path[path.len() - 3..]
+    } else {
+        ""
+    };
+    let relative = &path[..path.len() - ext.len()];
+    if relative.is_empty() || !stems.contains(&note_key(relative)) {
+        return None;
+    }
+    let segments: Vec<&str> = relative
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let old_segments: Vec<&str> = old.split('/').filter(|s| !s.is_empty()).collect();
+    let new_segments: Vec<&str> = new.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() || old_segments.is_empty() || new_segments.is_empty() {
+        return None;
+    }
+    let mut rebuilt: Vec<&str> = segments.clone();
+    if is_folder {
+        // the folder's links are the ones that *start* with its path: a link
+        // that leads with another folder named it from somewhere else, and a
+        // prefix it does not lead with was never this folder
+        let under = segments.len() > old_segments.len()
+            && segments[..old_segments.len()]
+                .iter()
+                .zip(&old_segments)
+                .all(|(left, right)| left.eq_ignore_ascii_case(right));
+        if !under {
+            return None;
+        }
+        rebuilt.splice(..old_segments.len(), new_segments.iter().copied());
+    } else {
+        // only the trailing name changes, so a path-qualified link keeps the
+        // folder it named
+        let same = segments
+            .last()
+            .zip(old_segments.last())
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+        if !same {
+            return None;
+        }
+        let last = new_segments.last()?;
+        *rebuilt.last_mut()? = last;
+    }
+    Some(format!("{}{}{}{}", rebuilt.join("/"), ext, gap, suffix))
+}
+
+/// Every `[[wikilink]]` splice that renamed `old` to `new`, as byte range and
+/// replacement. The target is spliced by the object's range, so an alias, a
+/// `#heading`/`^block` suffix and the surrounding text stay byte-identical:
+/// no regex over the file.
+fn link_edits(
+    text: &str,
+    old: &str,
+    new: &str,
+    is_folder: bool,
+    stems: &HashSet<String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    let document = parse_document(text);
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for line in &document.lines {
+        for object in &line.objects {
+            if !matches!(&object.kind, InlineObjectKind::WikiLink { .. }) {
+                continue;
+            }
+            // the object covers `[[…]]`; the target is the part inside
+            let start = object.range.start + 2;
+            let Some(end) = object.range.end.checked_sub(2) else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let Some(inner) = text.get(start..end) else {
+                continue;
+            };
+            // the parser splits the alias at the first `|` and trims the target
+            let raw = inner.split('|').next().unwrap_or(inner);
+            let core = raw.trim();
+            if core.is_empty() {
+                continue;
+            }
+            let Some(rewritten) = retarget_link(core, old, new, is_folder, stems) else {
+                continue;
+            };
+            let offset = start + (raw.len() - raw.trim_start().len());
+            edits.push((offset..offset + core.len(), rewritten));
+        }
+    }
+    edits
+}
+
+/// `text` with `edits` spliced in, back to front so earlier ranges stay valid.
+fn splice_links(text: &str, edits: &[(std::ops::Range<usize>, String)]) -> String {
+    let mut out = text.to_string();
+    for (range, replacement) in edits.iter().rev() {
+        out.replace_range(range.clone(), replacement);
+    }
+    out
+}
+
+/// The caret after `edits`: every splice before it moves it by the length
+/// difference, and a caret inside a rewritten target parks at its end. The
+/// editor clamps whatever comes back, so a stale offset is safe.
+fn map_caret(caret: usize, edits: &[(std::ops::Range<usize>, String)]) -> usize {
+    let mut mapped = caret as isize;
+    for (range, replacement) in edits {
+        if range.end <= caret {
+            mapped += replacement.len() as isize - range.len() as isize;
+        } else if range.start < caret {
+            mapped = range.start as isize + replacement.len() as isize;
+        }
+    }
+    usize::try_from(mapped.max(0)).unwrap_or(0)
+}
+
+/// One note's text with every `[[wikilink]]` that named `old` now naming
+/// `new`, and how many links changed.
+fn rewrite_links_in_text(
+    text: &str,
+    old: &str,
+    new: &str,
+    is_folder: bool,
+    stems: &HashSet<String>,
+) -> (String, usize) {
+    let edits = link_edits(text, old, new, is_folder, stems);
+    let count = edits.len();
+    (splice_links(text, &edits), count)
 }
 
 /// Every backlink of `target`, and whether the cap hid any: the count is the
@@ -8934,7 +9255,10 @@ impl NotesPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaletteItem, fuzzy_score, match_ranges, order_palette_items};
+    use super::{
+        PaletteItem, fuzzy_score, map_caret, match_ranges, order_palette_items,
+        rewrite_links_in_text, splice_links,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -9052,6 +9376,75 @@ mod tests {
         assert_eq!(
             &"# Note\n\n## Section\n"[headings[1].byte..][..7],
             "Section"
+        );
+    }
+
+    /// The link pass reads the parser's objects and splices only the target
+    /// text: an alias, a heading suffix and the sentence around it survive.
+    #[test]
+    fn a_rename_rewrites_only_the_link_target() {
+        let stems: std::collections::HashSet<String> =
+            ["alpha", "beta"].into_iter().map(str::to_string).collect();
+        let text = "See [[alpha]] and [[alpha|the first]] and [[alpha#Notes]]. \n\
+                    Also [[alpha ^block]] and [[ALPHA]].\n";
+        let (rewritten, count) = rewrite_links_in_text(text, "alpha", "gamma", false, &stems);
+        assert_eq!(count, 5, "every spelling of the old name");
+        assert_eq!(
+            rewritten,
+            "See [[gamma]] and [[gamma|the first]] and [[gamma#Notes]]. \n\
+             Also [[gamma ^block]] and [[gamma]].\n"
+        );
+    }
+
+    /// A target the editor cannot resolve is not a link to the renamed note:
+    /// the pass leaves it exactly as the author wrote it.
+    #[test]
+    fn a_link_that_already_fails_to_resolve_is_left_alone() {
+        let stems: std::collections::HashSet<String> =
+            ["alpha"].into_iter().map(str::to_string).collect();
+        let (rewritten, count) = rewrite_links_in_text(
+            "[[missing]] and [[alphabet]]",
+            "alpha",
+            "gamma",
+            false,
+            &stems,
+        );
+        assert_eq!(count, 0);
+        assert_eq!(rewritten, "[[missing]] and [[alphabet]]");
+    }
+
+    /// A path-qualified link keeps its folder part; renaming the folder moves
+    /// the links that named a note inside it.
+    #[test]
+    fn a_folder_rename_moves_the_prefix_of_the_links_under_it() {
+        let stems: std::collections::HashSet<String> =
+            ["alpha", "plan"].into_iter().map(str::to_string).collect();
+        let (rewritten, count) =
+            rewrite_links_in_text("[[alpha/plan]] and [[plan]]", "alpha", "beta", true, &stems);
+        assert_eq!(count, 1);
+        assert_eq!(rewritten, "[[beta/plan]] and [[plan]]");
+        let (rewritten, count) = rewrite_links_in_text(
+            "[[alpha/plan]]",
+            "alpha/plan",
+            "alpha/roadmap",
+            false,
+            &stems,
+        );
+        assert_eq!(count, 1);
+        assert_eq!(rewritten, "[[alpha/roadmap]]");
+    }
+
+    /// The caret follows the splices it sits after, and lands at the end of a
+    /// target it sat inside — the editor clamps the rest.
+    #[test]
+    fn the_caret_survives_a_link_rewrite() {
+        let edits = vec![(4..9, "gamma".to_string())];
+        assert_eq!(super::map_caret(3, &edits), 3);
+        assert_eq!(map_caret(6, &edits), 9);
+        assert_eq!(map_caret(12, &edits), 12);
+        assert_eq!(
+            splice_links("[[alpha]]!", &[(2..7, "gamma".to_string())]),
+            "[[gamma]]!"
         );
     }
 
