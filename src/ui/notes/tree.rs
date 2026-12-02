@@ -44,7 +44,121 @@ pub(super) struct ListCounts {
     pub(super) pinned: usize,
 }
 
+/// What a row carries while it is being dragged. The payload is only the
+/// entry's path and kind: the drop re-reads the tree, so a drag that outlives
+/// a store change moves what is on disk now, not what was on screen when the
+/// press started.
+pub(super) struct DraggedEntry {
+    pub(super) path: PathBuf,
+    pub(super) is_folder: bool,
+}
+
+/// The chip the pointer carries: the entry's name, so the drag reads as "this
+/// note", not as a ghost of the whole row.
+struct DragPreview {
+    name: String,
+    is_folder: bool,
+}
+
+impl gpui::Render for DragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::TREE_ICON_GAP))
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::line_strong())
+            .child(icon(
+                if self.is_folder {
+                    "icons/icon-folder.svg"
+                } else {
+                    "icons/icon-note.svg"
+                },
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text())
+                    .child(self.name.clone()),
+            )
+    }
+}
+
 impl NotesPage {
+    /// What a drop means: the dragged entry moves into `folder` (which is
+    /// always a folder row). The tree's own `move_entry` does the work — the
+    /// same call the "Move to folder…" card makes — so a drag cannot reach a
+    /// move the card would refuse, and a failure is the card's own message.
+    ///
+    /// A no-op drop (the entry's current parent) says nothing: a toast that
+    /// claims a move that did not happen is worse than silence.
+    pub(super) fn drop_entry_on_folder(
+        &mut self,
+        dragged: &DraggedEntry,
+        folder: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scope) = self.notes_root() else {
+            return;
+        };
+        let parent = dragged
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| scope.clone());
+        // the drag carried a path, and the payload is re-checked here: the row
+        // it came from may be gone by the time the drop lands
+        if !dragged.path.exists() {
+            self.notice(cx, NoticeKind::Error, "that entry is gone");
+            return;
+        }
+        if parent == folder {
+            return;
+        }
+        match notes_core::move_entry(&scope, &dragged.path, folder) {
+            Ok(new_path) => {
+                self.after_path_change(&dragged.path, &new_path, window, cx);
+                // the folder it landed in has to show it, or the row vanishes
+                // into a collapsed band and the drag reads as a delete
+                self.expanded.insert(folder.to_path_buf());
+                self.remember_expanded();
+                self.notice(
+                    cx,
+                    NoticeKind::Info,
+                    if dragged.is_folder {
+                        "folder moved"
+                    } else {
+                        "note moved"
+                    },
+                );
+            }
+            Err(err) => self.notice(cx, NoticeKind::Error, &err.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Whether `dragged` may land on `folder`: never on itself, never into its
+    /// own descendant (a folder cannot hold itself), and never on the folder it
+    /// already lives in — that drop would be a silent no-op, so the row does not
+    /// even light up for it.
+    pub(super) fn accepts_drop(dragged: &DraggedEntry, folder: &Path) -> bool {
+        if dragged.path == folder {
+            return false;
+        }
+        if dragged.path.is_dir() && folder.starts_with(&dragged.path) {
+            return false;
+        }
+        dragged.path.parent() != Some(folder)
+    }
+
     pub(super) fn is_pinned(&self, path: &Path) -> bool {
         let relative = store_relative(&self.store_root, path);
         self.prefs.pinned.iter().any(|pinned| pinned == &relative)
@@ -1104,6 +1218,40 @@ impl NotesPage {
                     cx.stop_propagation();
                 })
             })
+            // a folder both drags (into another folder) and drops (a note or a
+            // folder onto it); the drag-over wash is the only cue that the drop
+            // will land, so it excludes the destination that would be a no-op
+            .on_drag(
+                DraggedEntry {
+                    path: item.full_path.clone(),
+                    is_folder: true,
+                },
+                {
+                    let name = item.name.clone();
+                    move |_, _, _, cx| {
+                        cx.new(|_| DragPreview {
+                            name: name.clone(),
+                            is_folder: true,
+                        })
+                    }
+                },
+            )
+            .drag_over::<DraggedEntry>({
+                let path = item.full_path.clone();
+                move |style, dragged: &DraggedEntry, _, _| {
+                    if Self::accepts_drop(dragged, &path) {
+                        style.bg(theme::accent_soft())
+                    } else {
+                        style
+                    }
+                }
+            })
+            .on_drop::<DraggedEntry>({
+                let path = item.full_path.clone();
+                cx.listener(move |this, dragged: &DraggedEntry, window, cx| {
+                    this.drop_entry_on_folder(dragged, &path, window, cx);
+                })
+            })
             .on_click({
                 let item = item.clone();
                 cx.listener(move |this, _, window, cx| {
@@ -1262,6 +1410,23 @@ impl NotesPage {
                     this.open_note_new_tab(path.clone(), window, cx);
                 })
             })
+            // a note is dragged by its whole row: the payload is the path, and
+            // the preview is a name chip the pointer carries
+            .on_drag(
+                DraggedEntry {
+                    path: item.full_path.clone(),
+                    is_folder: false,
+                },
+                {
+                    let name = item.name.clone();
+                    move |_, _, _, cx| {
+                        cx.new(|_| DragPreview {
+                            name: name.clone(),
+                            is_folder: false,
+                        })
+                    }
+                },
+            )
             .child(icon(
                 "icons/icon-note.svg",
                 px(theme::icon_tiny()),

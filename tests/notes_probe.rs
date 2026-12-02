@@ -8202,3 +8202,189 @@ fn tags_come_from_inline_hashtags_and_frontmatter_not_code_fences(cx: &mut TestA
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A drag: press on the source row, move past gpui's 2 px threshold so the
+/// drag starts, move again onto the destination (the hovered hitbox is what
+/// the drop reads), then release. This is the sequence gpui's own drag test
+/// dispatches, so the probe exercises the real `on_drag`/`on_drop` path
+/// rather than a helper the app added for tests.
+fn drag_onto(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+    let start = bounds(cx, from).unwrap_or_else(|| panic!("{from} missing from the frame"));
+    let end = bounds(cx, to).unwrap_or_else(|| panic!("{to} missing from the frame"));
+    let origin = Point {
+        x: start.origin.x + start.size.width / 2.,
+        y: start.origin.y + start.size.height / 2.,
+    };
+    let target = Point {
+        x: end.origin.x + end.size.width / 2.,
+        y: end.origin.y + end.size.height / 2.,
+    };
+    cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    // past the threshold: this is the frame that turns the press into a drag
+    cx.simulate_mouse_move(
+        Point {
+            x: origin.x + px(8.),
+            y: origin.y + px(8.),
+        },
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_note_dragged_onto_a_folder_moves_there(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-drag");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(alpha.join("archive")).unwrap();
+    std::fs::write(alpha.join("archive/old.md"), "# Old\n").unwrap();
+    std::fs::write(alpha.join("loose.md"), "# Loose\n\nbody\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    assert!(
+        alpha.join("loose.md").is_file(),
+        "the note starts at the scope root"
+    );
+    drag_onto(cx, "note-item-loose.md", "note-item-archive");
+    draw(cx);
+
+    assert!(
+        alpha.join("archive/loose.md").is_file(),
+        "the drop moved the note into the folder it landed on"
+    );
+    assert!(
+        !alpha.join("loose.md").exists(),
+        "and it is not in two places"
+    );
+    // the buffer followed the move, the way the row menu's Move does: a drag
+    // that renamed the path out from under an open note would raise a conflict
+    assert!(
+        page.read_with(cx, |page, _| page
+            .note_paths_for_probe()
+            .iter()
+            .any(|path| path.ends_with("archive/loose.md"))),
+        "the tree shows the note in its new home"
+    );
+    // the destination is expanded: a row dropped into a collapsed band reads
+    // as a delete
+    assert!(
+        bounds(cx, "note-item-loose.md").is_some(),
+        "the moved note is visible, not hidden in a collapsed folder"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn a_drop_that_could_not_move_says_why(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-drag-into-self");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(alpha.join("outer/inner")).unwrap();
+    std::fs::write(alpha.join("outer/inner/deep.md"), "# Deep\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // the inner folder only draws once its parent is open, and a drag needs
+    // both rows on screen
+    click(cx, "note-item-outer");
+    draw(cx);
+
+    // a folder dragged into its own descendant: `accepts_drop` refuses it, so
+    // the row never lights up and the drop is refused with the same voice the
+    // Move card uses
+    drag_onto(cx, "note-item-outer", "note-item-inner");
+    draw(cx);
+
+    assert!(
+        alpha.join("outer/inner").is_dir(),
+        "a folder cannot be moved into itself, so nothing moved"
+    );
+    assert!(
+        alpha.join("outer/inner/deep.md").is_file(),
+        "the descendant is still where it was"
+    );
+    let notice = page
+        .read_with(cx, |page, _| page.notice_text_for_probe())
+        .unwrap_or_default();
+    assert!(
+        notice.contains("cannot be moved into itself"),
+        "a refused drop names why: {notice:?}"
+    );
+
+    // A drop onto the folder the entry already lives in is the other refusal,
+    // and the one only `accepts_drop` makes: `move_entry` answers Ok with the
+    // same path for it, so a drop that got that far would fire a "note moved"
+    // toast over a note that did not move.
+    std::fs::write(alpha.join("outer/here.md"), "# Here\n").unwrap();
+    cx.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.refresh_from_disk_for_probe(window, cx);
+        });
+    });
+    draw(cx);
+    drag_onto(cx, "note-item-here.md", "note-item-outer");
+    draw(cx);
+    assert!(
+        alpha.join("outer/here.md").is_file(),
+        "the note stayed where it was"
+    );
+    let notice = page
+        .read_with(cx, |page, _| page.notice_text_for_probe())
+        .unwrap_or_default();
+    assert!(
+        !notice.contains("note moved"),
+        "a no-op drop claims nothing: {notice:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
