@@ -7068,6 +7068,12 @@ fn recovered_buffers_list_what_was_parked(cx: &mut TestAppContext) {
     // Open shows the text read-only and never writes a note
     click(cx, "recovery-open-1");
     assert!(bounds(cx, "recovery-preview").is_some(), "Open previews it");
+    // the header names the note the buffer belongs to, not the file the app
+    // parked it in: the id prefix is the app's bookkeeping, not the user's
+    let header = page
+        .read_with(cx, |page, _| page.recovery_preview_name_for_probe())
+        .expect("the preview remembers whose text it is");
+    assert_eq!(header, "note.md", "the preview header names the note");
     assert_eq!(
         std::fs::read_to_string(home.join("notes/projects/alpha/note.md")).unwrap(),
         "# Note\n\nHello **world**.\n",

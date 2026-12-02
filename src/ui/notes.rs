@@ -725,7 +725,9 @@ pub struct NotesPage {
     /// The parked buffer the card is showing read-only, with the editor that
     /// holds its text. Opening one never writes to a note, so this is the
     /// whole "open" verb: show it, let the user copy it.
-    recovery_preview: Option<(PathBuf, gpui::Entity<warpui_kit_markdown::LiveEditorState>)>,
+    /// The open preview: the note's name for the header (the file name is the
+    /// id folder's business, not the user's), and the read-only document.
+    recovery_preview: Option<(String, gpui::Entity<warpui_kit_markdown::LiveEditorState>)>,
     /// The row waiting on its second Delete. The card is the modal here, so
     /// its own toast would draw under the scrim; a confirm in the row is the
     /// surface the user can actually reach.
@@ -4181,6 +4183,13 @@ impl NotesPage {
     /// Every row the card would list for the current query, unclipped — for
     /// the probe that proves a match past the twelfth is reachable.
     #[doc(hidden)]
+    /// The name the open recovery preview is showing — for the probe that
+    /// proves the header names the note, not the parked file.
+    #[doc(hidden)]
+    pub fn recovery_preview_name_for_probe(&self) -> Option<String> {
+        self.recovery_preview.as_ref().map(|(name, _)| name.clone())
+    }
+
     pub fn palette_rows_for_probe(&self, cx: &App) -> Vec<PathBuf> {
         self.palette_rows(cx)
             .into_iter()
@@ -7312,7 +7321,10 @@ impl NotesPage {
                     cx,
                 );
                 self.recovery_confirm = None;
-                self.recovery_preview = Some((entry.path, editor));
+                // the row's own name, not the file's: the card says "Ideas.md",
+                // and a header of `20261202-090000-cd34-Ideas.md` would answer
+                // a question the user did not ask
+                self.recovery_preview = Some((entry.note_name, editor));
             }
             Err(err) => self.notice(
                 cx,
@@ -7509,11 +7521,7 @@ impl NotesPage {
 
         // the preview hangs under the list so the rows stay put while the
         // user copies from the text
-        let preview = self.recovery_preview.as_ref().map(|(path, editor)| {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
+        let preview = self.recovery_preview.as_ref().map(|(name, editor)| {
             div()
                 .id("recovery-preview")
                 .debug_selector(|| "recovery-preview".into())
