@@ -5427,3 +5427,120 @@ fn ctrl_n_prefills_the_cursor_folder(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+/// The remember-where-the-window-stood rule, end to end in one scratch HOME:
+/// the first launch opens centred at the design size, the rect the window
+/// reports after a move is written through on the store poll, and a second
+/// launch in the same HOME opens at that rect instead of centred. The rect is
+/// asserted from the window (`window.bounds()`), never from the prefs field,
+/// and the window is opened through the same `WindowOptions` `main.rs` builds
+/// so the launch path itself is under test. The headless platform carries an
+/// explicitly opened origin through (no compositor re-places it) but never
+/// generates a move, so the origin is only asserted on the reopen.
+#[gpui::test]
+fn remembered_window_rect_reopens_the_next_launch(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    /// Opens the page the way the binary does: the prefs decide the box, and
+    /// nothing else puts a size on the window.
+    fn open_at_launch_bounds(
+        cx: &mut TestAppContext,
+        launch: Launch,
+    ) -> (gpui::WindowHandle<NotesPage>, gpui::Entity<NotesPage>) {
+        let bounds = cx.update(|cx| warp_notes::ui_prefs::launch_bounds(cx));
+        let mut page: Option<gpui::Entity<NotesPage>> = None;
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let built = cx.new(|cx| NotesPage::new(launch.clone(), window, cx));
+                    page = Some(built.clone());
+                    built
+                },
+            )
+            .unwrap()
+        });
+        (handle, page.unwrap())
+    }
+
+    let home = temp_home("warpnotes-probe-geometry");
+    let launch = Launch {
+        store_root: Some(home.join("notes")),
+        repo_scope: None,
+        open_note: None,
+        whole_store: false,
+    };
+
+    // first launch, nothing remembered: the design's centred box
+    let (handle, _page) = open_at_launch_bounds(cx, launch.clone());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let fresh = cx.update(|window, _| window.bounds());
+    assert_eq!(
+        fresh.size,
+        size(
+            px(warp_notes::ui_prefs::DEFAULT_WINDOW_W),
+            px(warp_notes::ui_prefs::DEFAULT_WINDOW_H)
+        ),
+        "a launch with no remembered rect opens at the design size"
+    );
+
+    // the user drags the window: the next poll samples the new rect and
+    // writes it through (this window is the only one open in the test app)
+    cx.simulate_resize(size(px(1180.), px(820.)));
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    let resized = cx.update(|window, _| window.bounds());
+    assert_eq!(
+        resized.size,
+        size(px(1180.), px(820.)),
+        "the window reports the size the poll sampled"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["window_box"]["w"], 1180);
+    assert_eq!(saved["window_box"]["h"], 820);
+
+    // closing saves the final rect too, not just the last poll's sample
+    cx.simulate_resize(size(px(1240.), px(860.)));
+    cx.run_until_parked();
+    assert!(cx.simulate_close(), "the window closes as asked");
+    let after_close: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        after_close["window_box"]["w"], 1240,
+        "the close samples the rect it went away with"
+    );
+
+    // the next launch in the same HOME opens at the remembered box
+    let restored = warp_notes::ui_prefs::UiPrefs::load()
+        .window_box
+        .expect("the poll and the close both wrote it");
+    assert_eq!((restored.w, restored.h), (1240, 860));
+    let (handle, _page) = open_at_launch_bounds(cx, launch);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.update(|window, _| window.bounds()),
+        gpui::Bounds::new(
+            Point {
+                x: px(restored.x as f32),
+                y: px(restored.y as f32),
+            },
+            size(px(1240.), px(860.))
+        ),
+        "the second launch opens at the remembered rect, not the design's"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

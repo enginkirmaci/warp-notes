@@ -925,7 +925,14 @@ impl NotesPage {
             loop {
                 cx.background_executor().timer(DISK_POLL).await;
                 if this
-                    .update_in(cx, |this, window, cx| this.poll_disk(window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        // the window's own rect rides the store's interval
+                        // instead of a timer of its own; a modal card does not
+                        // stand it down, because the sample writes only when
+                        // the rect moved and a card never moves the window
+                        this.track_bounds(window);
+                        this.poll_disk(window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -942,8 +949,13 @@ impl NotesPage {
             window.focus(&page.page_focus, cx);
         }
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak.update(cx, |page, cx| page.flush_saves(cx));
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |page, cx| {
+                page.flush_saves(cx);
+                // the poll's last sample is up to one interval old, and the
+                // close is the moment the rect is final
+                page.track_bounds(window);
+            });
             true
         });
         // the About list is seeded with this app above. The installed siblings
@@ -2193,6 +2205,44 @@ impl NotesPage {
             }
         }
         self.sync_active_tab();
+    }
+
+    /// The window's rect as the settings file stores it. A maximized or
+    /// fullscreen window keeps the box it would come back to, so toggling
+    /// fullscreen and quitting does not forget where the window stood.
+    fn bounds_rect(window: &Window) -> Option<crate::ui_prefs::WindowBox> {
+        use crate::ui_prefs::WindowBox;
+        let boxed = match window.window_bounds() {
+            gpui::WindowBounds::Windowed(bounds) => bounds,
+            gpui::WindowBounds::Maximized(bounds) => bounds,
+            gpui::WindowBounds::Fullscreen(bounds) => bounds,
+        };
+        let boxed = WindowBox {
+            x: boxed.origin.x.to_i32(),
+            y: boxed.origin.y.to_i32(),
+            w: boxed.size.width.to_i32(),
+            h: boxed.size.height.to_i32(),
+        };
+        boxed.sane()
+    }
+
+    /// Samples the window's rect on the store loop's interval and writes the
+    /// prefs only when it moved: the file is a rewrite, so saving every poll
+    /// (let alone every frame) would put the settings doc through hundreds of
+    /// atomic replaces for one drag. A drag or a resize therefore lands within
+    /// one poll, and the close samples the final rect itself. The prefs are
+    /// last-writer-wins across the windows sharing the file, so two windows
+    /// each tracking their own rect is the multi-instance answer rather than
+    /// an election.
+    fn track_bounds(&mut self, window: &Window) {
+        let Some(boxed) = Self::bounds_rect(window) else {
+            return;
+        };
+        if self.prefs.window_box == Some(boxed) {
+            return;
+        }
+        self.prefs.window_box = Some(boxed);
+        self.prefs.save();
     }
 
     /// The conflict bar's Reload: drop the local buffer and re-read the note.

@@ -2,16 +2,69 @@
 //! they survive restarts: the list width, the reduce-motion choice, and every
 //! user-arranged piece of the shell — the open rail section, the list pane's
 //! visibility, which note was open and which folders were expanded, and the
-//! repo scope reached through the titlebar's up button. Appearance applies at
-//! once (the design has no Save on it), so every change writes straight
-//! through. Paths are stored relative to the notes store root, so a store
-//! that moves house does not strand them.
+//! repo scope reached through the titlebar's up button. It also remembers
+//! where the window stood, so a launch reopens it there instead of centring
+//! the same 1500×960 box every time. Appearance applies at once (the design
+//! has no Save on it), so every change writes straight through. Paths are
+//! stored relative to the notes store root, so a store that moves house does
+//! not strand them.
 
 use std::path::{Path, PathBuf};
 
+use gpui::{App, Bounds, Pixels, point, px, size};
 use serde::{Deserialize, Serialize};
 use warpui_kit_core::shell;
 use warpui_kit_platform::config::Store;
+
+/// The window a first launch opens at: the design's size, centred on the
+/// primary display. A remembered box that no display overlaps falls back to
+/// it as well (see [`UiPrefs::window_bounds`]).
+pub const DEFAULT_WINDOW_W: f32 = 1500.;
+pub const DEFAULT_WINDOW_H: f32 = 960.;
+
+/// The floor and ceiling a remembered rect is clamped into: below the floor
+/// the list pane and the editor have no room between them, so it is also the
+/// window's `window_min_size` — the live window cannot be dragged under what
+/// a later load would refuse. Above the ceiling is not a screen a compositor
+/// reports. The origin's ceiling covers a wall of monitors either way.
+pub const MIN_WINDOW_W: f32 = 640.;
+pub const MIN_WINDOW_H: f32 = 480.;
+const MAX_WINDOW_SIDE: i32 = 16_384;
+const MAX_ORIGIN: i32 = 65_536;
+
+/// A window rect in window pixels, the shape the suite's other windows
+/// remember (`warp-pomodoro`'s `bounds_full`). Integers keep the settings
+/// document `Eq` and the file stable; the window boundary converts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl WindowBox {
+    /// The box a hand-edited file is allowed to describe. A side under the
+    /// window's own floor is dropped (`warp-pomodoro` drops its broken boxes
+    /// the same way) rather than reopened as a 3 px window — and because the
+    /// live window's `window_min_size` is that same floor, only a file this
+    /// window did not write can be under it. A side above a very wide screen
+    /// is clamped instead, since the corner the user left the window in is
+    /// still worth keeping. Whether that spot still meets a display is
+    /// [`UiPrefs::window_bounds`]'s call.
+    pub fn sane(self) -> Option<Self> {
+        if self.w < MIN_WINDOW_W as i32 || self.h < MIN_WINDOW_H as i32 {
+            return None;
+        }
+        Some(Self {
+            x: self.x.clamp(-MAX_ORIGIN, MAX_ORIGIN),
+            y: self.y.clamp(-MAX_ORIGIN, MAX_ORIGIN),
+            w: self.w.min(MAX_WINDOW_SIDE),
+            h: self.h.min(MAX_WINDOW_SIDE),
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +89,10 @@ pub struct UiPrefs {
     pub store_path: Option<String>,
     /// The repo scope a `--repo` launch pinned or the up button reached.
     pub notes_scope: Option<String>,
+    /// Where the window stood, so the next launch reopens it there. `None` is
+    /// a launch that has never been moved (or a pre-geometry file): it opens
+    /// centred at the design size.
+    pub window_box: Option<WindowBox>,
 }
 
 impl Default for UiPrefs {
@@ -52,6 +109,7 @@ impl Default for UiPrefs {
             pinned: Vec::new(),
             store_path: None,
             notes_scope: None,
+            window_box: None,
         }
     }
 }
@@ -61,6 +119,14 @@ fn prefs_path() -> PathBuf {
         return path;
     }
     crate::paths::AppPaths::config_dir().join("settings.json")
+}
+
+/// The rect this launch opens at, read once before the window exists: the
+/// remembered box when it still meets a display, else the centred design
+/// size. The binary's bootstrap and the headless probe share this, so the
+/// probe proves the launch path instead of a copy of it.
+pub fn launch_bounds(cx: &App) -> Bounds<Pixels> {
+    UiPrefs::load().window_bounds(cx)
 }
 
 impl UiPrefs {
@@ -91,6 +157,36 @@ impl UiPrefs {
             .save(self);
     }
 
+    /// The rect this window opens at: the remembered box when it still meets
+    /// a display, else the centred design size. The call is made once, before
+    /// the window exists, because a window that opens off-screen (the monitor
+    /// it was left on is gone) is worse than the friction this removes. There
+    /// is no attempt to move it back onto a display: the box's sizes were
+    /// already clamped on load, so "no display overlaps it at all" is the only
+    /// broken case left, and centring is the simplest honest answer.
+    ///
+    /// Two windows share one settings file (multi-instance is free). Each one
+    /// tracks its own rect and writes it on change, so the last window to move
+    /// wins — the same last-writer rule the other `UiPrefs` fields follow.
+    pub fn window_bounds(&self, cx: &App) -> Bounds<Pixels> {
+        self.window_box
+            .and_then(WindowBox::sane)
+            .map(|boxed| {
+                Bounds::new(
+                    point(px(boxed.x as f32), px(boxed.y as f32)),
+                    size(px(boxed.w as f32), px(boxed.h as f32)),
+                )
+            })
+            .filter(|bounds| {
+                cx.displays()
+                    .iter()
+                    .any(|display| overlaps(display.visible_bounds(), *bounds))
+            })
+            .unwrap_or_else(|| {
+                Bounds::centered(None, size(px(DEFAULT_WINDOW_W), px(DEFAULT_WINDOW_H)), cx)
+            })
+    }
+
     /// Values a hand-edited file may hold that the rest of the app would
     /// otherwise have to re-check on every use.
     fn normalized(mut self) -> Self {
@@ -107,8 +203,18 @@ impl UiPrefs {
             .store_path
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
+        self.window_box = self.window_box.and_then(WindowBox::sane);
         self
     }
+}
+
+/// Whether two rects share any area. A remembered window is worth reopening
+/// only when at least a corner of it is on some display.
+fn overlaps(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.origin.x < b.origin.x + b.size.width
+        && b.origin.x < a.origin.x + a.size.width
+        && a.origin.y < b.origin.y + b.size.height
+        && b.origin.y < a.origin.y + a.size.height
 }
 
 fn normalize_relative_list(paths: Vec<String>, cap: usize) -> Vec<String> {
@@ -163,6 +269,12 @@ mod tests {
             pinned: vec!["alpha/note.md".into()],
             store_path: Some("/mnt/notes".into()),
             notes_scope: Some("alpha".into()),
+            window_box: Some(WindowBox {
+                x: 120,
+                y: 80,
+                w: 1280,
+                h: 800,
+            }),
         };
         let text = serde_json::to_string(&prefs).unwrap();
         let parsed: UiPrefs = serde_json::from_str(&text).unwrap();
@@ -177,6 +289,16 @@ mod tests {
         assert_eq!(parsed.pinned, vec!["alpha/note.md"]);
         assert_eq!(parsed.store_path.as_deref(), Some("/mnt/notes"));
         assert_eq!(parsed.notes_scope.as_deref(), Some("alpha"));
+        assert_eq!(
+            parsed.window_box,
+            Some(WindowBox {
+                x: 120,
+                y: 80,
+                w: 1280,
+                h: 800
+            }),
+            "the window rect round-trips"
+        );
 
         let legacy: UiPrefs = serde_json::from_str("{\"list_width\": 400}").unwrap();
         assert_eq!(legacy.list_width, 400.);
@@ -187,6 +309,98 @@ mod tests {
         assert!(legacy.recent.is_empty());
         assert!(legacy.pinned.is_empty());
         assert_eq!(legacy.store_path, None);
+        assert_eq!(
+            legacy.window_box, None,
+            "a file written before the window rect loads as \"never moved\""
+        );
+    }
+
+    /// A remembered rect is kept when it is sane, dropped when it is not a
+    /// window at all, and clamped when it is merely oversized — the file is
+    /// hand-editable, so none of these may reach `WindowOptions`.
+    #[test]
+    fn window_box_is_clamped_or_dropped_on_load() {
+        let kept = UiPrefs {
+            window_box: Some(WindowBox {
+                x: 40,
+                y: 60,
+                w: 1200,
+                h: 900,
+            }),
+            ..UiPrefs::default()
+        }
+        .normalized();
+        assert_eq!(
+            kept.window_box,
+            Some(WindowBox {
+                x: 40,
+                y: 60,
+                w: 1200,
+                h: 900
+            })
+        );
+
+        // a 3 px or a 12 px window is not a window: it opens centred instead
+        for broken in [
+            WindowBox {
+                x: 0,
+                y: 0,
+                w: 3,
+                h: 3,
+            },
+            WindowBox {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 6,
+            },
+            WindowBox {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 900,
+            },
+            WindowBox {
+                x: 0,
+                y: 0,
+                w: -1200,
+                h: 900,
+            },
+        ] {
+            let prefs = UiPrefs {
+                window_box: Some(broken),
+                ..UiPrefs::default()
+            }
+            .normalized();
+            assert_eq!(prefs.window_box, None, "dropped: {broken:?}");
+        }
+
+        // a tiled off-screen box is clamped, not dropped
+        let absurd = UiPrefs {
+            window_box: Some(WindowBox {
+                x: i32::MAX,
+                y: i32::MIN,
+                w: 90_000,
+                h: 90_000,
+            }),
+            ..UiPrefs::default()
+        }
+        .normalized();
+        assert_eq!(
+            absurd.window_box,
+            Some(WindowBox {
+                x: MAX_ORIGIN,
+                y: -MAX_ORIGIN,
+                w: MAX_WINDOW_SIDE,
+                h: MAX_WINDOW_SIDE,
+            })
+        );
+
+        // the JSON path goes through the same pass
+        let legacy: UiPrefs =
+            serde_json::from_str("{\"window_box\": {\"x\": 0, \"y\": 0, \"w\": 2, \"h\": 2}}")
+                .unwrap();
+        assert_eq!(legacy.normalized().window_box, None);
     }
 
     #[test]

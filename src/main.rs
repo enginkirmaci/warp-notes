@@ -9,7 +9,7 @@ use warp_notes::ui::notes::{Launch, NotesPage};
 use warp_notes::{assets, logging, paths, theme};
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 use std::path::PathBuf;
 
@@ -88,11 +88,26 @@ fn main() {
                 None,
             )]);
 
-            let bounds = Bounds::centered(None, size(px(1500.), px(960.)), cx);
+            // the window reopens where it was left, and only a file with no
+            // rect (or a rect no display still meets) opens centred: the
+            // prefs decide both, so the launch keeps one rule. Multi-instance
+            // is free and the rect is last-writer-wins across the windows
+            // sharing this file.
+            let bounds = warp_notes::ui_prefs::launch_bounds(cx);
             let launch = parse_launch();
+            // the floor a remembered rect is clamped to is also the live
+            // window's floor: a drag can never leave a box the next launch
+            // would refuse to reopen. Fixed when the window is created (this
+            // gpui has no runtime setter), so both come from the prefs' own
+            // minimum.
+            let min_size = size(
+                px(warp_notes::ui_prefs::MIN_WINDOW_W),
+                px(warp_notes::ui_prefs::MIN_WINDOW_H),
+            );
             let _ = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(min_size),
                     app_id: Some("warp-notes".into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Warp Notes".into()),
