@@ -5204,3 +5204,226 @@ fn a_stale_tab_caret_clamps_to_the_new_text(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+/// The create form's name field, typed into by handle: the prefill and the
+/// form's own state are what these probes read, and a click on the field
+/// would only re-place the caret.
+fn set_create_name(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>, value: &str) {
+    let input = page.read_with(cx, |page, _| page.create_name_input_handle().clone());
+    cx.update(|window, cx| {
+        input.update(cx, |field, cx| {
+            field.set_value(value.to_string(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+/// The create form's folder field, read back as the user sees it.
+fn create_folder_value(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>) -> String {
+    let input = page.read_with(cx, |page, _| page.create_folder_input_handle().clone());
+    cx.update(|_, cx| input.read(cx).value().to_string())
+}
+
+/// Ctrl+N is the keyboard's own new note: it opens the form with the name
+/// field armed, Enter in that field writes the note to disk and opens it —
+/// no pointer at the app's most keyboard-ish moment.
+#[gpui::test]
+fn ctrl_n_then_enter_creates_the_note(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-create-enter");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "Ctrl+N opens the inline form"
+    );
+    // typing lands in the name field, not in the tree or the editor
+    cx.simulate_input("keyboard note");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let name_handle = page.read_with(cx, |page, _| page.create_name_input_handle().clone());
+    assert_eq!(
+        cx.update(|_, cx| name_handle.read(cx).value().to_string()),
+        "keyboard note",
+        "the name field has the keys, so typing lands in it"
+    );
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let created = alpha.join("keyboard note.md");
+    assert!(
+        created.is_file(),
+        "Enter in the name field created the note on disk: {created:?}"
+    );
+    assert!(
+        bounds(cx, "note-create-form").is_none(),
+        "a successful create closes the form"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created),
+        "the new note opens in the editor"
+    );
+
+    // the second field is a submit surface too: tab into the folder field,
+    // name a note and press Enter there — a form that only answers Enter in
+    // one of its fields still costs the pointer
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_create_name(cx, &page, "from folder field");
+    let folder_handle = page.read_with(cx, |page, _| page.create_folder_input_handle().clone());
+    cx.update(|window, cx| {
+        folder_handle.update(cx, |field, cx| field.focus(window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        alpha.join("from folder field.md").is_file(),
+        "Enter in the folder field creates the note too"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Escape is the way back out: the form closes, nothing reaches the disk, and
+/// the list has the keys again so the next arrow moves the cursor.
+#[gpui::test]
+fn escape_closes_the_create_form_without_writing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-create-escape");
+    let alpha = home.join("notes/projects/alpha");
+    let before: Vec<_> = std::fs::read_dir(&alpha)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let tree_focus = page.read_with(cx, |page, _| page.tree_focus_handle());
+
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_create_name(cx, &page, "never written");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-create-form").is_none(),
+        "Escape closes the form"
+    );
+    assert!(
+        !alpha.join("never written.md").exists(),
+        "nothing was written"
+    );
+    let after: Vec<_> = std::fs::read_dir(&alpha)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert_eq!(before.len(), after.len(), "the folder gained no entry");
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "the list has the keys back after the form closes"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Ctrl+N points the form where the user is looking: with the tree cursor on
+/// a folder row the folder field is prefilled with it, and the created note
+/// lands inside that folder instead of the scope root.
+#[gpui::test]
+fn ctrl_n_prefills_the_cursor_folder(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-create-folder");
+    let alpha = home.join("notes/projects/alpha");
+    // a folder the tree can hold a cursor on
+    let demo = alpha.join("demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    std::fs::write(demo.join("inside.md"), "# Inside\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // clicking the folder row parks the tree cursor on it and expands it
+    click(cx, "note-item-demo");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(demo.clone()),
+        "the row press puts the cursor on the folder"
+    );
+
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        create_folder_value(cx, &page),
+        "demo",
+        "the folder field is prefilled with the cursor's folder, relative to the scope"
+    );
+
+    set_create_name(cx, &page, "in demo");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let created = demo.join("in demo.md");
+    assert!(
+        created.is_file(),
+        "the note landed inside the cursor's folder: {created:?}"
+    );
+    assert!(
+        !alpha.join("in demo.md").exists(),
+        "and not at the scope root"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created),
+        "the note inside the folder is the one that opened"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

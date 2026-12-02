@@ -2483,6 +2483,62 @@ impl NotesPage {
         }
     }
 
+    /// The folder a new note lands in when the form's folder field stays
+    /// untouched, relative to the pinned scope: the tree cursor's folder when
+    /// it sits on one, else the open note's folder, else the scope root. The
+    /// address bar of the create form, in the same units `new_note_here`
+    /// writes into it, so Ctrl+N lands where the user is looking instead of
+    /// always at the root.
+    fn create_folder_prefill(&self) -> String {
+        let Some(root) = self.notes_root() else {
+            return String::new();
+        };
+        let folder = self
+            .tree_cursor
+            .as_ref()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .or_else(|| {
+                self.open_note
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf)
+            });
+        // a cursor or a note outside the scope cannot be named relative to it
+        // and `create_note` refuses to leave the root anyway, so that case
+        // falls back to the scope root the empty field already means
+        folder
+            .and_then(|folder| {
+                folder
+                    .strip_prefix(&root)
+                    .ok()
+                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opens the inline create form pre-pointed at [`Self::create_folder_prefill`]:
+    /// Ctrl+N and the list head's plus share it, so both start the same form
+    /// in the same folder.
+    fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.create_folder_prefill();
+        self.create_open = true;
+        self.create_folder
+            .update(cx, |field, cx| field.set_value(folder, window, cx));
+        self.create_name
+            .update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Closes the create form and hands the keyboard back to the list it was
+    /// opened over: the fields leave the tree with the form, and focus on a
+    /// gone element would swallow the next arrow.
+    fn close_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_open = false;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
     /// The bottom-right toast: an error stays longer and carries a close
     /// button; a spawned timer hides it so no user action is needed.
     pub(crate) fn notice(&mut self, cx: &mut Context<Self>, kind: NoticeKind, text: &str) {
@@ -3315,6 +3371,19 @@ impl NotesPage {
     pub fn store_path_input_handle(&self) -> &Entity<InputState> {
         &self.store_path_input
     }
+
+    /// The create form's name field, so a probe types into it by handle
+    /// instead of hunting the frame.
+    #[doc(hidden)]
+    pub fn create_name_input_handle(&self) -> &Entity<InputState> {
+        &self.create_name
+    }
+
+    /// The create form's folder field: the prefill Ctrl+N leaves is read here.
+    #[doc(hidden)]
+    pub fn create_folder_input_handle(&self) -> &Entity<InputState> {
+        &self.create_folder
+    }
 }
 
 fn byte_to_char(text: &str, byte: usize) -> usize {
@@ -3923,10 +3992,7 @@ impl Render for NotesPage {
                     this.save_current(cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "n" {
-                    this.create_open = true;
-                    this.create_name
-                        .update(cx, |field, cx| field.focus(window, cx));
-                    cx.notify();
+                    this.open_create_form(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "\\" {
                     this.toggle_list(cx);
@@ -4019,8 +4085,9 @@ impl Render for NotesPage {
                     this.close_find(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.create_open {
-                    this.create_open = false;
-                    cx.notify();
+                    // the form's own handler answers this first; this is the
+                    // fallback for a press that reached the page root instead
+                    this.close_create_form(window, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.tab_menu.is_some() {
                     this.tab_menu = None;
@@ -6673,7 +6740,11 @@ impl NotesPage {
             }))
             // the head: the live counts, the list's tools, then the scope
             .child(self.render_list_head(notes_count, pinned_count, can_create, cx))
-            // inline "new note" form, stacked for the narrow column
+            // inline "new note" form, stacked for the narrow column. Both
+            // fields hand Enter up (a single-line input only propagates it),
+            // so one handler here makes Enter submit from either of them and
+            // Escape back out — the form is the keyboard surface, not a pair
+            // of fields the pointer has to leave.
             .when(self.create_open, |card| {
                 card.child(
                     div()
@@ -6684,6 +6755,15 @@ impl NotesPage {
                         .gap_1()
                         .pt_2()
                         .px_3()
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter" {
+                                this.create_note(window, cx);
+                                cx.stop_propagation();
+                            } else if event.keystroke.key == "escape" {
+                                this.close_create_form(window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .child(warpui_kit_core::field::text(
                             "field-create_name",
                             &self.create_name,
@@ -6736,9 +6816,8 @@ impl NotesPage {
                                         .text_size(px(theme::font_control()))
                                         .text_color(theme::text_muted())
                                         .hover(|s| s.bg(theme::raised()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.create_open = false;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_create_form(window, cx);
                                         }))
                                         .child("Cancel"),
                                 ),
@@ -6849,9 +6928,16 @@ impl NotesPage {
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(theme::raised()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_open = !this.create_open;
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    // the toggle opens what Ctrl+N opens: the
+                                    // same prefill, the same name field; only
+                                    // closing is a bare state flip, since the
+                                    // form's fields leave with it
+                                    if this.create_open {
+                                        this.close_create_form(window, cx);
+                                    } else {
+                                        this.open_create_form(window, cx);
+                                    }
                                 }))
                                 .child(icon(
                                     "icons/icon-plus.svg",
@@ -8126,10 +8212,7 @@ impl NotesPage {
                             .text_color(theme::text())
                             .hover(|s| s.bg(theme::raised()))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_open = true;
-                                this.create_name
-                                    .update(cx, |field, cx| field.focus(window, cx));
-                                cx.notify();
+                                this.open_create_form(window, cx);
                             }))
                             .child(icon(
                                 "icons/icon-plus.svg",
