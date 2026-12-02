@@ -55,6 +55,13 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 - `paths::migrate_legacy_layout()` runs before logging and marks its scan
   one-shot; name collisions keep both sides and retry on the next start.
 - `AppPaths::config_dir()` is the app's settings folder, **not** the store.
+- Recovered buffers live at `<config_dir>/recovery/<stamp>-<rand>-<name>`, written
+  by `NotesPage::park_recovery` when a buffer conflicts. `src/recovery.rs` owns
+  the folder: the listing (`list`), the age label, the containment-checked
+  `delete` and the 30-day `purge` run from `NotesPage::new`. A name that does
+  not parse is listed with `parked_at: None`, not dropped; delete touches only
+  files the folder owns, never a note. Settings → General's row opens the card,
+  whose Open is read-only (copy out) — no restore-into-note path.
 
 ## Tests
 

@@ -76,6 +76,7 @@ Multi-instance is free: every launch opens its own window.
 | `~/notes/journal/` | today's note, one `YYYY-MM-DD.md` per day (a repo's days live under its own folder when the tree is pinned) |
 | `~/notes/.warp-notes/templates/` | your templates — `*.md` files offered by "New from template…"; `daily.md` seeds today's note. Substitutes `{{date}}`, `{{time}}` and `{{title}}` |
 | `~/notes/.warp-notes/trash/` | the Trash: deleted notes wait here and purge after 30 days |
+| `~/.warp/notes/recovery/` | recovered buffers: a note that lost a conflict has its text parked here, listed under Settings → General ("Recovered buffers") and purged after 30 days |
 | `~/.warp/notes/settings.json` | the versioned settings |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 

@@ -715,6 +715,19 @@ pub struct NotesPage {
     /// The Trash card's own focus, so Escape reaches its handler: a card with
     /// no focus handle never sees the key, and its rows keep it after a restore.
     trash_focus: gpui::FocusHandle,
+    /// The Recovered buffers card: the conflicts the app parked in its own
+    /// settings folder, so a rescue no longer depends on finding a log line.
+    recovery_open: bool,
+    /// Its own focus, like the Trash card's: Escape must reach the card.
+    recovery_focus: gpui::FocusHandle,
+    /// The parked buffer the card is showing read-only, with the editor that
+    /// holds its text. Opening one never writes to a note, so this is the
+    /// whole "open" verb: show it, let the user copy it.
+    recovery_preview: Option<(PathBuf, gpui::Entity<warpui_kit_markdown::LiveEditorState>)>,
+    /// The row waiting on its second Delete. The card is the modal here, so
+    /// its own toast would draw under the scrim; a confirm in the row is the
+    /// surface the user can actually reach.
+    recovery_confirm: Option<PathBuf>,
     /// Ctrl+P quick open over the whole store.
     palette_open: bool,
     /// Bumped by every open, so a walk that lands after the card closed (or
@@ -769,6 +782,9 @@ impl NotesPage {
             prefs.save();
         }
         crate::trash::purge_trash(&store_root, crate::trash::MAX_AGE);
+        // the same pass for the conflicted buffers this app parks in its own
+        // folder: a crash loop must not fill the settings folder either
+        crate::recovery::purge(&crate::paths::AppPaths::config_dir());
         let store_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(store_root.display().to_string())
@@ -1021,6 +1037,10 @@ impl NotesPage {
             tab_menu: None,
             trash_open: false,
             trash_focus: cx.focus_handle(),
+            recovery_open: false,
+            recovery_focus: cx.focus_handle(),
+            recovery_preview: None,
+            recovery_confirm: None,
             palette_open: false,
             palette_generation: 0,
             palette_input,
@@ -1264,6 +1284,7 @@ impl NotesPage {
         if self.prompt.is_some()
             || self.palette_open
             || self.trash_open
+            || self.recovery_open
             || self.shortcut_open
             || self.search_results_open
         {
@@ -2002,6 +2023,8 @@ impl NotesPage {
         self.search_results_open = false;
         self.palette_open = false;
         self.trash_open = false;
+        self.recovery_open = false;
+        self.recovery_preview = None;
         self.close_shortcuts(window, cx);
         self.context_open = false;
         self.find_open = false;
@@ -2156,6 +2179,8 @@ impl NotesPage {
         self.prompt = None;
         self.row_menu = None;
         self.trash_open = false;
+        self.recovery_open = false;
+        self.recovery_preview = None;
         self.close_shortcuts(window, cx);
         self.search_results_open = false;
         self.palette_input.update(cx, |field, cx| {
@@ -2907,6 +2932,8 @@ impl NotesPage {
         self.search_selected = 0;
         self.palette_open = false;
         self.trash_open = false;
+        self.recovery_open = false;
+        self.recovery_preview = None;
         self.close_shortcuts(window, cx);
         self.search.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
@@ -5158,6 +5185,9 @@ impl Render for NotesPage {
         if self.trash_open {
             root = root.child(self.render_trash_dialog(cx));
         }
+        if self.recovery_open {
+            root = root.child(self.render_recovery_card(cx));
+        }
         if self.shortcut_open {
             root = root.child(self.render_shortcuts(cx));
         }
@@ -7054,6 +7084,380 @@ impl NotesPage {
         self.shortcut_open = true;
         window.focus(&self.shortcut_focus, cx);
         cx.notify();
+    }
+
+    /// Where this app parks a conflicted buffer: its own settings folder,
+    /// beside the settings file, never the store.
+    pub(crate) fn recovery_dir(&self) -> PathBuf {
+        crate::recovery::dir(&crate::paths::AppPaths::config_dir())
+    }
+
+    /// Opens the Recovered buffers card. It comes from Settings, so the other
+    /// overlays close and the card takes the keys.
+    pub(crate) fn open_recovery_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.row_menu = None;
+        self.prompt = None;
+        self.palette_open = false;
+        self.shortcut_open = false;
+        self.search_results_open = false;
+        self.recovery_preview = None;
+        self.recovery_confirm = None;
+        self.recovery_open = true;
+        window.focus(&self.recovery_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the card (and its preview) and hands the keys back. The preview
+    /// editor would otherwise keep the focus on a surface the next frame
+    /// removes.
+    fn close_recovery_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recovery_open = false;
+        self.recovery_preview = None;
+        self.recovery_confirm = None;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Shows one parked buffer read-only. It never writes to a note: the
+    /// conflicted text is shown so the user can copy it, and "restore into
+    /// the note" is deliberately not offered — a copy back into a live note
+    /// could clobber a newer edit, which is what parking the buffer was for.
+    fn preview_recovery(
+        &mut self,
+        entry: crate::recovery::RecoveryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match std::fs::read_to_string(&entry.path) {
+            Ok(text) => {
+                let editor = warpui_kit_markdown::read_only_document(
+                    gpui::SharedString::from(text),
+                    window,
+                    cx,
+                );
+                self.recovery_confirm = None;
+                self.recovery_preview = Some((entry.path, editor));
+            }
+            Err(err) => self.notice(
+                cx,
+                NoticeKind::Error,
+                &format!("could not open the copy: {err}"),
+            ),
+        }
+        cx.notify();
+    }
+
+    /// The first Delete: the row asks, the second press deletes. A parked
+    /// buffer is the user's text, so no click removes it outright.
+    fn ask_delete_recovery(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.recovery_confirm = Some(path);
+        cx.notify();
+    }
+
+    /// Deletes one parked buffer after the row's confirm. This is the app's
+    /// own copy, never a note in the store, so it goes for good — the text it
+    /// held was the conflict copy of a note the store still has (or the user
+    /// already copied it out of the preview).
+    fn delete_recovery(&mut self, entry: crate::recovery::RecoveryEntry, cx: &mut Context<Self>) {
+        self.recovery_confirm = None;
+        match crate::recovery::delete(&crate::paths::AppPaths::config_dir(), &entry.path) {
+            Ok(()) => {
+                if self
+                    .recovery_preview
+                    .as_ref()
+                    .is_some_and(|(open, _)| *open == entry.path)
+                {
+                    self.recovery_preview = None;
+                }
+                // no toast: the toast layer draws under this card's scrim, so
+                // the row leaving the list is the feedback the user can see.
+                // An error is the exception worth raising above it.
+                tracing::info!("deleted the parked copy of {}", entry.note_name);
+            }
+            Err(err) => self.notice(
+                cx,
+                NoticeKind::Error,
+                &format!("could not delete it: {err}"),
+            ),
+        }
+        cx.notify();
+    }
+
+    /// The Recovered buffers card: one row per parked buffer with its note's
+    /// file name, its age and its two verbs. A rescue surface, not a file
+    /// manager: no rename, no folder, no path editing.
+    fn render_recovery_card(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let config = crate::paths::AppPaths::config_dir();
+        let entries = crate::recovery::list(&crate::recovery::dir(&config));
+        let count = entries.len();
+        let now = crate::recovery::now_seconds();
+        let mut list = div()
+            .id("recovery-list")
+            .debug_selector(|| "recovery-list".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(360.))
+            .overflow_y_scroll();
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .py_4()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_faint())
+                    .child("No parked buffers."),
+            );
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = entry.clone();
+            let name = entry.note_name.clone();
+            let age = crate::recovery::age_label(entry.parked_at, now);
+            let open_entry = entry.clone();
+            let delete_entry = entry.clone();
+            let confirming = self.recovery_confirm.as_ref() == Some(&entry.path);
+            let confirm_entry = entry.clone();
+            let cancel_path = entry.path.clone();
+            list = list.child(
+                div()
+                    .id(("recovery-row", index as u64))
+                    .debug_selector(move || format!("recovery-row-{index}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .px_2()
+                    .py_1p5()
+                    .hover(|style| style.bg(theme::raised()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(SharedString::from(theme::code_font()))
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_dim())
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_faint())
+                            .child(age),
+                    )
+                    .child(
+                        div()
+                            .id(("recovery-open-one", index as u64))
+                            .debug_selector(move || format!("recovery-open-{index}"))
+                            .a11y_button("Open the recovered buffer")
+                            .cursor_pointer()
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .px_2()
+                            .py_0p5()
+                            .text_size(px(theme::font_control()))
+                            .text_color(theme::accent_ink())
+                            .hover(|style| style.bg(theme::raised()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.preview_recovery(open_entry.clone(), window, cx);
+                            }))
+                            .child("Open"),
+                    )
+                    .when(confirming, |row| {
+                        // the second press is the one that deletes: the verb
+                        // says so, and Cancel puts the row back
+                        row.child(
+                            div()
+                                .id(("recovery-delete-yes", index as u64))
+                                .debug_selector(move || format!("recovery-delete-yes-{index}"))
+                                .a11y_button("Confirm deleting the recovered buffer")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .px_2()
+                                .py_0p5()
+                                .text_size(px(theme::font_control()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::DANGER)
+                                .hover(|style| style.bg(theme::tint(theme::DANGER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_recovery(confirm_entry.clone(), cx);
+                                }))
+                                .child("Delete it"),
+                        )
+                        .child(
+                            div()
+                                .id(("recovery-delete-cancel", index as u64))
+                                .debug_selector(move || format!("recovery-delete-cancel-{index}"))
+                                .a11y_button("Keep the recovered buffer")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .px_2()
+                                .py_0p5()
+                                .text_size(px(theme::font_control()))
+                                .text_color(theme::text_dim())
+                                .hover(|style| style.bg(theme::raised()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.recovery_confirm.as_ref() == Some(&cancel_path) {
+                                        this.recovery_confirm = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Keep"),
+                        )
+                    })
+                    .when(!confirming, |row| {
+                        row.child(
+                            div()
+                                .id(("recovery-delete", index as u64))
+                                .debug_selector(move || format!("recovery-delete-{index}"))
+                                .a11y_button("Delete the recovered buffer")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .px_2()
+                                .py_0p5()
+                                .text_size(px(theme::font_control()))
+                                .text_color(theme::DANGER)
+                                .hover(|style| style.bg(theme::tint(theme::DANGER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask_delete_recovery(delete_entry.path.clone(), cx);
+                                }))
+                                .child("Delete"),
+                        )
+                    }),
+            );
+        }
+
+        // the preview hangs under the list so the rows stay put while the
+        // user copies from the text
+        let preview = self.recovery_preview.as_ref().map(|(path, editor)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            div()
+                .id("recovery-preview")
+                .debug_selector(|| "recovery-preview".into())
+                .mt_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::hairline())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_muted())
+                        .child(format!("{name} — read-only, select to copy")),
+                )
+                .child(
+                    div()
+                        .id("recovery-preview-scroll")
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .child(warpui_kit_markdown::render_read_only_document_in_card(
+                            editor, cx,
+                        )),
+                )
+        });
+
+        let card = div()
+            .id("notes-recovery-dialog")
+            .debug_selector(|| "notes-recovery-dialog".into())
+            .role(gpui::Role::Dialog)
+            .track_focus(&self.recovery_focus)
+            .occlude()
+            .w(px(theme::TRASH_WIDTH))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::popup())
+            .shadow_lg()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_recovery_card(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::font_brand()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Recovered buffers"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child(format!("{count} item(s)")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child("A conflicted note's text waits here for 30 days, then it is purged."),
+            )
+            .child(list)
+            .when_some(preview, |card, preview| card.child(preview))
+            .child(
+                div().flex().flex_row().justify_end().gap_2().child(
+                    div()
+                        .id("recovery-close")
+                        .debug_selector(|| "recovery-close".into())
+                        .a11y_button("Close Recovered buffers")
+                        .cursor_pointer()
+                        .rounded(px(6.))
+                        .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .bg(theme::accent())
+                        .text_color(theme::on_accent())
+                        .text_size(px(theme::font_control()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_recovery_card(window, cx);
+                        }))
+                        .child("Close"),
+                ),
+            );
+        div()
+            .id("notes-recovery-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme::SCRIM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_recovery_card(window, cx);
+                }),
+            )
+            .child(card)
+            .into_any_element()
     }
 
     /// Hands the keyboard back after a dialog or a menu closes.

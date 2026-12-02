@@ -132,6 +132,7 @@ impl NotesPage {
                 vec![
                     self.store_row(window, cx),
                     self.trash_row(cx),
+                    self.recovery_row(cx),
                     self.text_row(),
                 ]
             }
@@ -260,6 +261,37 @@ impl NotesPage {
                     this.open_trash_dialog(window, cx);
                 }))
                 .child("Open Trash"),
+            false,
+        )
+    }
+
+    /// The conflict copies the app parked in its own folder: the surface that
+    /// names them, so a user whose note was overwritten can still get the text
+    /// back. Same shape and voice as the Trash row beside it.
+    fn recovery_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let count = crate::recovery::list(&self.recovery_dir()).len();
+        kit::row_with_desc(
+            "settings-row-Recovered buffers",
+            "Recovered buffers",
+            format!("{count} parked item(s). A conflicted note's text waits here for 30 days."),
+            div()
+                .id("settings-recovery-open")
+                .debug_selector(|| "settings-recovery-open".into())
+                .a11y_button("Open Recovered buffers")
+                .cursor_pointer()
+                .rounded(px(6.))
+                .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                .px_3()
+                .flex()
+                .items_center()
+                .bg(theme::raised())
+                .text_size(px(theme::font_control()))
+                .text_color(theme::text_dim())
+                .hover(|style| style.bg(theme::accent_soft()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_recovery_card(window, cx);
+                }))
+                .child("Open Recovered buffers"),
             false,
         )
     }

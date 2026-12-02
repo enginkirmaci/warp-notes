@@ -6972,3 +6972,241 @@ fn reopening_a_trashed_note_does_not_resurrect_it(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------
+// Recovered buffers (Settings → General)
+// ---------------------------------------------------------------------------
+
+/// A parked buffer's name as `park_recovery` writes it: local `%Y%m%d-%H%M%S`,
+/// a 4-hex rand and the note's own file name.
+fn parked_name(stamp: &str, rand: &str, note: &str) -> String {
+    format!("{stamp}-{rand}-{note}")
+}
+
+/// A stamp the launch purge will keep: the real park is never older than 30
+/// days, and a stamp far in the past would (correctly) be purged on open.
+fn parked_stamp(seconds_ago: i64) -> String {
+    (chrono::Local::now() - chrono::Duration::seconds(seconds_ago))
+        .format("%Y%m%d-%H%M%S")
+        .to_string()
+}
+
+/// A scratch config folder under the scenario's own home, so a probe never
+/// reads or writes the developer's real recovery folder.
+fn recovery_dir(home: &std::path::Path) -> PathBuf {
+    warp_notes::recovery::dir(&home.join(".warp").join("notes"))
+}
+
+fn park_copy(home: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    let dir = recovery_dir(home);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[gpui::test]
+fn recovered_buffers_list_what_was_parked(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-recovery-list");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // two plausible parks: a conflicting "note.md" and a stray "todo.md"
+    park_copy(
+        &home,
+        &parked_name(&parked_stamp(2 * 86_400), "0a1b", "note.md"),
+        "mine\n",
+    );
+    park_copy(
+        &home,
+        &parked_name(&parked_stamp(3_600), "beef", "todo.md"),
+        "todo\n",
+    );
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "rail-settings");
+    click(cx, "settings-recovery-open");
+    assert!(
+        bounds(cx, "notes-recovery-dialog").is_some(),
+        "the Recovered buffers card opens from Settings"
+    );
+    // both rows are drawn, newest first, each naming its note's file
+    assert!(bounds(cx, "recovery-row-0").is_some());
+    assert!(bounds(cx, "recovery-row-1").is_some());
+    assert!(bounds(cx, "recovery-row-2").is_none());
+    let newest = bounds(cx, "recovery-open-0").expect("the newest row has its verbs");
+    let older = bounds(cx, "recovery-open-1").expect("the older row has its verbs");
+    assert!(
+        newest.origin.y < older.origin.y,
+        "the newest park is listed first"
+    );
+    // the row's own text is the note's name, which a probe reads off the list
+    // summary the card draws from
+    let names: Vec<String> = warp_notes::recovery::list(&recovery_dir(&home))
+        .into_iter()
+        .map(|entry| entry.note_name)
+        .collect();
+    assert_eq!(names, ["todo.md", "note.md"], "both note names are listed");
+
+    // Open shows the text read-only and never writes a note
+    click(cx, "recovery-open-1");
+    assert!(bounds(cx, "recovery-preview").is_some(), "Open previews it");
+    assert_eq!(
+        std::fs::read_to_string(home.join("notes/projects/alpha/note.md")).unwrap(),
+        "# Note\n\nHello **world**.\n",
+        "opening a parked buffer leaves the note alone"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-recovery-dialog").is_none(),
+        "Escape closes the card"
+    );
+    let page_focus = page.read_with(cx, |page, _| page.page_focus_handle());
+    assert!(
+        cx.update(|window, _| page_focus.is_focused(window)),
+        "with the list out of the section, the page root takes the keys back"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn a_recovered_buffer_can_be_deleted(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-recovery-delete");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let doomed = park_copy(
+        &home,
+        &parked_name(&parked_stamp(2 * 86_400), "0a1b", "note.md"),
+        "mine\n",
+    );
+    let kept = park_copy(
+        &home,
+        &parked_name(&parked_stamp(3_600), "beef", "todo.md"),
+        "todo\n",
+    );
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "rail-settings");
+    click(cx, "settings-recovery-open");
+    // the newest row is todo.md, the older one note.md. The first press asks.
+    click(cx, "recovery-delete-1");
+    assert!(
+        doomed.exists(),
+        "one press only asks; the copy is still there"
+    );
+    assert!(bounds(cx, "recovery-delete-yes-1").is_some());
+    // Keep puts the row back without deleting
+    click(cx, "recovery-delete-cancel-1");
+    assert!(doomed.exists(), "Keep deletes nothing");
+    assert!(bounds(cx, "recovery-delete-1").is_some());
+
+    click(cx, "recovery-delete-1");
+    click(cx, "recovery-delete-yes-1");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(!doomed.exists(), "the confirmed copy's file is gone");
+    assert!(kept.exists(), "the other copy is untouched");
+    assert_eq!(
+        warp_notes::recovery::list(&recovery_dir(&home)).len(),
+        1,
+        "the card lists only the survivor now"
+    );
+    assert!(
+        bounds(cx, "recovery-row-1").is_none(),
+        "its row is gone too"
+    );
+    assert_eq!(
+        warp_notes::recovery::list(&recovery_dir(&home))[0].note_name,
+        "todo.md",
+        "the still-listed copy is the untouched one"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn an_unparseable_recovery_file_is_listed_not_dropped(cx: &mut TestAppContext) {
+    // a stray name must not crash the card: it is the user's text either way
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-recovery-stray");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    park_copy(
+        &home,
+        &parked_name(&parked_stamp(3_600), "0a1b", "note.md"),
+        "mine\n",
+    );
+    // a copy some earlier build (or a hand-edit) left behind: no stamp
+    park_copy(&home, "left-behind-copy.md", "precious\n");
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "rail-settings");
+    click(cx, "settings-recovery-open");
+    assert!(
+        bounds(cx, "recovery-row-1").is_some(),
+        "a name that does not parse still gets a row"
+    );
+    // the stray is the older row and its age cell says so rather than
+    // claiming a time it cannot know (the row carries no note age of its own)
+    click(cx, "recovery-open-0");
+    assert!(
+        bounds(cx, "recovery-preview").is_some(),
+        "the dated copy opens its preview"
+    );
+    let entries = warp_notes::recovery::list(&recovery_dir(&home));
+    assert_eq!(entries.len(), 2);
+    let stray = entries
+        .iter()
+        .find(|entry| entry.path.ends_with("left-behind-copy.md"))
+        .expect("the stray is listed");
+    assert_eq!(stray.parked_at, None, "it claims no age it cannot know");
+    assert_eq!(stray.note_name, "left-behind-copy.md");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
