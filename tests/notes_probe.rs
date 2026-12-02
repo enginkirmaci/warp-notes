@@ -2052,8 +2052,10 @@ fn move_note_updates_the_open_path(cx: &mut TestAppContext) {
     click(cx, "note-item-note.md");
     click_str(cx, "note-actions-note.md");
     click(cx, "notes-menu-move");
-    set_prompt(cx, &page, "archive");
-    click(cx, "notes-prompt-confirm");
+    // the free-text path prompt is gone: the card lists the real folders, so
+    // this old scenario drives the picker instead (the scope root is row 0)
+    set_folder_picker(cx, &page, "archive");
+    click(cx, "folder-picker-row-0");
 
     assert!(!alpha.join("note.md").exists());
     assert_eq!(
@@ -6346,6 +6348,289 @@ fn a_folder_rename_moves_the_links_under_it(cx: &mut TestAppContext) {
         "the toast says folder and counts the moved link"
     );
     assert!(alpha.join("roadmaps/roadmap.md").exists());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn set_folder_picker(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>, value: &str) {
+    let input = page.read_with(cx, |page, _| page.folder_picker_input_handle().clone());
+    cx.update(|window, cx| {
+        input.update(cx, |field, cx| {
+            field.set_value(value.to_string(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+/// The row menu's "Move to folder…" used to be a free-text path: a typo got
+/// "folder does not exist" and nothing showed which folders existed. The card
+/// now lists the scope's real folders from the tree already in hand, filters
+/// them with the palette's scorer, and Enter moves the note through the same
+/// `move_entry` + `after_path_change` pair — so the open path follows.
+#[gpui::test]
+fn move_to_folder_picks_a_folder_from_the_list(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-folder-pick");
+    let alpha = home.join("notes/projects/alpha");
+    // a nested tree: the picker must list the scope root and every folder
+    // below it, at any depth
+    std::fs::create_dir_all(alpha.join("archive/deep")).unwrap();
+    std::fs::create_dir_all(alpha.join("drafts")).unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    click(cx, "note-item-note.md");
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-move");
+    draw(cx);
+    assert!(
+        bounds(cx, "folder-picker").is_some(),
+        "the row menu opens the picker card",
+    );
+    assert!(
+        bounds(cx, "folder-picker-input").is_some(),
+        "the card has a filter field",
+    );
+    assert!(
+        bounds(cx, "folder-picker-row-0").is_some(),
+        "the card lists the scope root first, so 'move back to the top' is a row",
+    );
+
+    let rows = page.read_with(cx, |page, cx| page.folder_picker_rows_for_probe(cx));
+    assert_eq!(
+        rows.first(),
+        Some(&alpha),
+        "the scope root is the first row: {rows:?}",
+    );
+    assert!(
+        rows.contains(&alpha.join("archive")) && rows.contains(&alpha.join("archive/deep")),
+        "every real folder is listed, nested ones included: {rows:?}",
+    );
+    assert!(
+        rows.contains(&alpha.join("drafts")),
+        "the folders next to the entry are listed too: {rows:?}",
+    );
+
+    // type a filter: the list narrows to the folders the scorer matches
+    set_folder_picker(cx, &page, "deep");
+    draw(cx);
+    let rows = page.read_with(cx, |page, cx| page.folder_picker_rows_for_probe(cx));
+    assert_eq!(
+        rows,
+        vec![alpha.join("archive/deep")],
+        "the filter narrows the list to the matching folder: {rows:?}",
+    );
+
+    // Enter picks the selected row and the note moves, on disk and in the page
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert!(
+        bounds(cx, "folder-picker").is_none(),
+        "Enter closes the card",
+    );
+    assert!(!alpha.join("note.md").exists(), "the old path is gone");
+    assert_eq!(
+        std::fs::read_to_string(alpha.join("archive/deep/note.md")).unwrap(),
+        "# Note\n\nHello **world**.\n",
+        "the note is at the picked folder on disk",
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.open_note_path(),
+            Some(alpha.join("archive/deep/note.md")),
+            "the editor followed the move, not just the toast",
+        );
+        assert_eq!(
+            page.tab_paths_for_probe(),
+            vec![alpha.join("archive/deep/note.md")],
+            "the tab followed the move",
+        );
+    });
+    assert_eq!(
+        cx.window_title().as_deref(),
+        Some("note.md — Warp Notes"),
+        "the window title follows the moved note",
+    );
+    let prefs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        prefs["open_note"], "projects/alpha/archive/deep/note.md",
+        "the remembered note follows the move",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Escape on the folder picker closes it and leaves the note exactly where it
+/// was: a card that can move a file must be cancellable.
+#[gpui::test]
+fn move_picker_escape_leaves_the_note_alone(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-folder-escape");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::create_dir_all(alpha.join("archive")).unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    click(cx, "note-item-note.md");
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-move");
+    draw(cx);
+    assert!(bounds(cx, "folder-picker").is_some(), "the picker is up");
+
+    // the selection is on a folder that would move it, and none of it happens
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(
+        bounds(cx, "folder-picker").is_none(),
+        "Escape closes the card",
+    );
+    assert!(
+        alpha.join("note.md").exists(),
+        "the note stays where it was after Escape",
+    );
+    assert!(
+        !alpha.join("archive/note.md").exists(),
+        "nothing landed in the folder the selection pointed at",
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.open_note_path(), Some(alpha.join("note.md")));
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The picker is a keyboard list like the quick open: the selection walks
+/// down and the list scrolls to keep the row in view, so a folder past the
+/// tenth row is reachable without a pointer.
+#[gpui::test]
+fn the_move_picker_keeps_its_selection_in_view(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-folder-scroll");
+    let alpha = home.join("notes/projects/alpha");
+    // enough folders that the ten-row viewport has to scroll
+    for index in 0..16 {
+        std::fs::create_dir_all(alpha.join(format!("folder-{index:02}"))).unwrap();
+    }
+    // the folders sort above the notes, so the note is opened by launch: the
+    // tree draws only its viewport and the row would be below the fold
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(alpha.join("note.md")),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // the folders sort above the note, so the row would sit below the tree's
+    // viewport: reach the note with the keyboard instead of a click
+    cx.simulate_keystrokes("ctrl-shift-e end shift-f10");
+    draw(cx);
+    click(cx, "notes-menu-move");
+    draw(cx);
+    let row_count = page.read_with(cx, |page, cx| page.folder_picker_rows_for_probe(cx).len());
+    assert!(
+        row_count > 10,
+        "the probe seeded {row_count} folder rows, enough to overflow the viewport",
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.folder_picker_scroll_offset_for_probe()),
+        gpui::Point::default(),
+        "a fresh card starts at the top of its list",
+    );
+
+    for _ in 0..12 {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.folder_picker_selected_for_probe()),
+        12,
+        "twelve Downs land on the thirteenth row",
+    );
+    let scrolled = page.read_with(cx, |page, _| page.folder_picker_scroll_offset_for_probe());
+    assert!(
+        scrolled.y < px(0.),
+        "the list scrolls to keep the stepped row in view: {scrolled:?}",
+    );
+    assert!(
+        bounds(cx, "folder-picker-row-12").is_some(),
+        "the selected row is drawn, not clipped out of the viewport",
+    );
+
+    // End reaches the last row, Home comes back to the root row
+    cx.simulate_keystrokes("end");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.folder_picker_selected_for_probe()),
+        row_count - 1,
+        "End goes to the last folder",
+    );
+    cx.simulate_keystrokes("home");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.folder_picker_selected_for_probe()),
+        0,
+        "Home goes back to the scope root",
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

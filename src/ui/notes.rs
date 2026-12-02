@@ -165,6 +165,21 @@ const PALETTE_RESTING_ROWS: usize = 12;
 /// match and scrolls; the selection keeps its row in view.
 const PALETTE_VISIBLE_ROWS: usize = 10;
 
+/// How many folder-picker rows fit on screen at once. The picker lists every
+/// folder of the scope and scrolls; the selection keeps its row in view.
+const FOLDER_PICKER_VISIBLE_ROWS: usize = 10;
+
+/// One folder-picker row's height. Unlike a quick-open row it draws one line
+/// (the store-relative path), so the height is one text line plus the same
+/// slack the palette row needs to keep the line inside its measured box.
+const FOLDER_PICKER_ROW_PAD: f32 = 8.;
+
+/// The folder-picker row's height, `scaled` with the app's text size so the
+/// list's uniform-row maths and the drawn row cannot disagree.
+pub fn folder_picker_row_height() -> f32 {
+    theme::scaled(warpui_kit_core::fonts::font_body() * 1.6 + FOLDER_PICKER_ROW_PAD)
+}
+
 /// One quick-open row: the title over its store-relative path, two lines, so
 /// `uniform_list` can size the whole list from one measured row.
 ///
@@ -281,7 +296,6 @@ struct TextStats {
 enum PromptKind {
     Rename,
     NewFolder,
-    MoveTo,
 }
 
 impl PromptKind {
@@ -289,7 +303,6 @@ impl PromptKind {
         match self {
             PromptKind::Rename => "Rename",
             PromptKind::NewFolder => "New folder",
-            PromptKind::MoveTo => "Move to folder",
         }
     }
 
@@ -297,7 +310,6 @@ impl PromptKind {
         match self {
             PromptKind::Rename => "Rename",
             PromptKind::NewFolder => "Create folder",
-            PromptKind::MoveTo => "Move",
         }
     }
 }
@@ -314,6 +326,18 @@ struct RowMenu {
     is_folder: bool,
     x: f32,
     y: f32,
+}
+
+/// The "Move to folder…" card: the entry being moved, and the scope folder
+/// whose descendants it may move into. Its rows are the folders of the tree
+/// already in hand, so the card never re-walks the store to fill itself.
+#[derive(Clone)]
+struct FolderPicker {
+    /// The note or folder the row menu asked to move.
+    target: PathBuf,
+    /// The scope root: the rows are its folders, and it is the entry's
+    /// ancestor, so "move back to the top" is a row like any other.
+    scope: PathBuf,
 }
 
 /// The tab strip's right-click menu, anchored at the pointer on one tab.
@@ -651,9 +675,17 @@ pub struct NotesPage {
     /// The template the open create form renders into the new note: set by
     /// "New from template", cleared by every path that opens the form itself.
     create_template: Option<PathBuf>,
-    /// The rename / new-folder / move prompt's field and target.
+    /// The rename / new-folder prompt's field and target.
     prompt: Option<PromptState>,
     prompt_input: Entity<InputState>,
+    /// The keyboard-first "Move to folder…" card: every folder of the scope,
+    /// filtered as it is typed.
+    folder_picker: Option<FolderPicker>,
+    folder_picker_input: Entity<InputState>,
+    folder_picker_selected: usize,
+    /// The picker list's scroll handle: the selection's row is kept in view so
+    /// a folder past the tenth is reachable by keyboard alone.
+    folder_picker_scroll: UniformListScrollHandle,
     /// The row action menu, anchored where the pointer opened it.
     row_menu: Option<RowMenu>,
     /// The template list, anchored where the row menu it came from was.
@@ -752,6 +784,20 @@ impl NotesPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("Folder (optional)"));
         let prompt_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Open a note…"));
+        let folder_picker_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter folders…"));
+        cx.subscribe(&folder_picker_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                // a new filter is a new list: the selection returns to the top
+                // and the list scrolls with it, or a kept offset would hide
+                // the row the keys are on
+                this.folder_picker_selected = 0;
+                this.folder_picker_scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&palette_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.palette_selected = 0;
@@ -949,6 +995,10 @@ impl NotesPage {
             create_template: None,
             prompt: None,
             prompt_input,
+            folder_picker: None,
+            folder_picker_input,
+            folder_picker_selected: 0,
+            folder_picker_scroll: UniformListScrollHandle::default(),
             row_menu: None,
             template_menu: None,
             create_menu: None,
@@ -2177,6 +2227,131 @@ impl NotesPage {
         self.open_note_new_tab(item.path, window, cx);
     }
 
+    /// The row menu's "Move to folder…": a keyboard-first card over the
+    /// folders the tree already in hand knows about, instead of a free-text
+    /// path a typo turns into "folder does not exist".
+    fn open_folder_picker(&mut self, target: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.notes_root() else {
+            return;
+        };
+        // the rows come from the tree already in hand: the row menu that opens
+        // this card is drawn from that same tree, so there is no second walk
+        self.folder_picker = Some(FolderPicker {
+            target,
+            scope: scope.clone(),
+        });
+        self.folder_picker_selected = 0;
+        self.folder_picker_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.row_menu = None;
+        self.prompt = None;
+        self.palette_open = false;
+        self.folder_picker_input.update(cx, |field, cx| {
+            field.set_value(String::new(), window, cx);
+            field.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_picker = None;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The picker's rows, in tree order: the scope root first (shown as `/`),
+    /// then every folder below it, store-relative. The order is the walk's own
+    /// depth-first order, so a folder sits next to its siblings the way the
+    /// tree draws them, and the root — "move back to the top" — is always the
+    /// first row.
+    fn folder_picker_rows(&self) -> Vec<PathBuf> {
+        let Some(picker) = self.folder_picker.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = vec![picker.scope.clone()];
+        collect_folder_paths(&self.tree, &mut rows);
+        rows
+    }
+
+    /// What the card lists right now: the rows, filtered and ranked by the same
+    /// [`fuzzy_score_spans`] walk quick open uses — one scorer, so the picker
+    /// and the palette cannot disagree about what "matches".
+    fn folder_picker_matches(&self, cx: &App) -> Vec<PathBuf> {
+        let query = self
+            .folder_picker_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let rows = self.folder_picker_rows();
+        if query.is_empty() {
+            return rows;
+        }
+        // the row's label is what the user reads and types against, and it is
+        // computed once per row: a comparator that re-built it would allocate
+        // its way through the sort
+        let mut scored: Vec<(i32, String, PathBuf)> = Vec::new();
+        for path in rows {
+            let label = self.folder_picker_label(&path);
+            if let Some((score, _)) = fuzzy_score_spans(&query, &label) {
+                scored.push((score, label, path));
+            }
+        }
+        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        scored.into_iter().map(|(_, _, path)| path).collect()
+    }
+
+    /// The row's one line: the store-relative folder path, or `/` for the
+    /// scope root itself.
+    fn folder_picker_label(&self, path: &Path) -> String {
+        let Some(picker) = self.folder_picker.as_ref() else {
+            return String::new();
+        };
+        match path.strip_prefix(&picker.scope) {
+            Ok(relative) if relative.as_os_str().is_empty() => "/".to_string(),
+            Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+            Err(_) => path.to_string_lossy().replace('\\', "/"),
+        }
+    }
+
+    /// Moves the picker's selection the way every list in the app moves its
+    /// cursor — `list_nav::step` over the row count — and asks the list's
+    /// scroll handle to keep the row on screen.
+    fn move_folder_picker_selection(&mut self, key: list_nav::ListKey, cx: &mut Context<Self>) {
+        let count = self.folder_picker_matches(cx).len();
+        if count == 0 {
+            return;
+        }
+        let next = list_nav::step(
+            Some(self.folder_picker_selected),
+            count,
+            key,
+            FOLDER_PICKER_VISIBLE_ROWS,
+        )
+        .unwrap_or(self.folder_picker_selected);
+        self.folder_picker_selected = next;
+        self.folder_picker_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enter or a press: move the entry into the selected folder through the
+    /// same `move_entry` + `after_path_change` pair the prompt used, so tabs,
+    /// pins, recent and the editor path keep following the file. The tree
+    /// cannot hold a folder inside itself, so the only refusals left are
+    /// `move_entry`'s own — an overwrite, or a folder into its descendant.
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.folder_picker_matches(cx);
+        let index = self
+            .folder_picker_selected
+            .min(rows.len().saturating_sub(1));
+        let Some(parent) = rows.get(index).cloned() else {
+            return;
+        };
+        self.folder_picker_selected = index;
+        self.pick_folder_path(parent, window, cx);
+    }
+
     /// Writes `text` to `path` only while the file still matches `expected`;
     /// `Ok(false)` means skipped because it changed on disk. No baseline
     /// (metadata unreadable) keeps the old write-through behavior.
@@ -3132,9 +3307,11 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scope) = self.notes_root() else {
+        // a window with no scope has no store to rename in; the move prefill
+        // that used to read the scope is gone, so only the guard remains
+        if self.notes_root().is_none() {
             return;
-        };
+        }
         let prefill = match kind {
             PromptKind::Rename => {
                 if target.is_dir() {
@@ -3150,11 +3327,6 @@ impl NotesPage {
                 }
             }
             PromptKind::NewFolder => String::new(),
-            PromptKind::MoveTo => target
-                .parent()
-                .and_then(|parent| parent.strip_prefix(&scope).ok())
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default(),
         };
         self.prompt_input.update(cx, |field, cx| {
             field.set_value(prefill, window, cx);
@@ -3190,21 +3362,13 @@ impl NotesPage {
                 };
                 notes_core::create_folder(&scope, &parent, &value).map(|new| (new, Some(parent)))
             }
-            PromptKind::MoveTo => {
-                let parent = match resolve_folder(&scope, &value) {
-                    Ok(parent) => parent,
-                    Err(err) => {
-                        self.notice(cx, NoticeKind::Error, &err.to_string());
-                        return;
-                    }
-                };
-                notes_core::move_entry(&scope, &prompt.target, &parent).map(|new| (new, None))
-            }
         };
         match outcome {
             Ok((new_path, new_parent)) => {
                 self.prompt = None;
                 self.restore_focus(window, cx);
+                // a prompt here renames or creates: a created folder is
+                // revealed under its parent, and a rename moves the open path
                 if prompt.kind == PromptKind::NewFolder {
                     if let Some(parent) = new_parent {
                         self.expanded.insert(parent);
@@ -3250,7 +3414,6 @@ impl NotesPage {
                         )
                     }
                     PromptKind::NewFolder => "folder created".to_string(),
-                    PromptKind::MoveTo => "note moved".to_string(),
                 };
                 self.notice(cx, NoticeKind::Info, &toast);
             }
@@ -3803,6 +3966,32 @@ impl NotesPage {
         self.palette_scroll.0.borrow().base_handle.offset()
     }
 
+    /// The folder picker's filter field — for the probe that types a filter.
+    #[doc(hidden)]
+    pub fn folder_picker_input_handle(&self) -> &Entity<InputState> {
+        &self.folder_picker_input
+    }
+
+    /// Every folder row the picker would list for the current filter,
+    /// unclipped — for the probe that checks the list is the real tree.
+    #[doc(hidden)]
+    pub fn folder_picker_rows_for_probe(&self, cx: &App) -> Vec<PathBuf> {
+        self.folder_picker_matches(cx)
+    }
+
+    /// The picker's selected row index — for the probe that walks the list.
+    #[doc(hidden)]
+    pub fn folder_picker_selected_for_probe(&self) -> usize {
+        self.folder_picker_selected
+    }
+
+    /// The picker list's scroll offset — for the probe that checks a stepped
+    /// row is actually brought into view, not just selected.
+    #[doc(hidden)]
+    pub fn folder_picker_scroll_offset_for_probe(&self) -> gpui::Point<gpui::Pixels> {
+        self.folder_picker_scroll.0.borrow().base_handle.offset()
+    }
+
     /// The settled repo scope — for headless scope-drop probes.
     #[doc(hidden)]
     pub fn notes_scope_for_probe(&self) -> Option<String> {
@@ -3952,6 +4141,19 @@ fn collect_tree_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<Pa
         out.push(item.full_path.clone());
         if item.is_folder {
             collect_tree_paths(&item.children, out);
+        }
+    }
+}
+
+/// [`collect_tree_paths`], folders only, in the same depth-first order: the
+/// folder picker's rows. A drawn folder is a folder that exists, so this reads
+/// the walk the list already paid for instead of adding a second one — and the
+/// scope root is not in `items`, so the caller pushes it first.
+fn collect_folder_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<PathBuf>) {
+    for item in items {
+        if item.is_folder {
+            out.push(item.full_path.clone());
+            collect_folder_paths(&item.children, out);
         }
     }
 }
@@ -4493,24 +4695,6 @@ fn rewrite_pref_list(list: &mut [String], store_root: &Path, old: &Path, new: &P
     }
 }
 
-fn resolve_folder(scope: &Path, value: &str) -> anyhow::Result<PathBuf> {
-    let mut target = scope.to_path_buf();
-    if !value.trim().is_empty() {
-        for segment in value.trim().split(['/', '\\']) {
-            if segment.is_empty() {
-                continue;
-            }
-            let name = notes_core::sanitize_entry_name(segment, false)
-                .ok_or_else(|| anyhow::anyhow!("folder name is not usable"))?;
-            target.push(name);
-        }
-    }
-    if !target.is_dir() {
-        anyhow::bail!("folder does not exist");
-    }
-    Ok(target)
-}
-
 fn menu_item(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -4861,6 +5045,9 @@ impl Render for NotesPage {
         }
         if let Some(prompt) = self.prompt.clone() {
             root = root.child(self.render_prompt(window, cx, prompt));
+        }
+        if self.folder_picker.is_some() {
+            root = root.child(self.render_folder_picker(window, cx));
         }
         if self.trash_open {
             root = root.child(self.render_trash_dialog(cx));
@@ -5775,7 +5962,7 @@ impl NotesPage {
                     let path = path.clone();
                     move |this, _, window, cx| {
                         this.row_menu = None;
-                        this.start_prompt(PromptKind::MoveTo, path.clone(), window, cx);
+                        this.open_folder_picker(path.clone(), window, cx);
                     }
                 }),
             ))
@@ -6142,7 +6329,6 @@ impl NotesPage {
         let hint = match kind {
             PromptKind::Rename => "The name becomes the file name. Notes keep their .md extension.",
             PromptKind::NewFolder => "The folder is created under the selected folder.",
-            PromptKind::MoveTo => "The folder path is relative to the current tree scope.",
         };
         let card = div()
             .id("notes-prompt-card")
@@ -6260,6 +6446,296 @@ impl NotesPage {
             )
             .child(card)
             .into_any_element()
+    }
+
+    /// The "Move to folder…" card: a filter field over the scope's real
+    /// folders. It is the palette's shell — a scrim, an occluding card, a
+    /// `uniform_list` of rows and the same Home/End capture — because a
+    /// keyboard list this app already has should not grow a second dialect.
+    fn render_folder_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let rows = self.folder_picker_matches(cx);
+        let row_count = rows.len();
+        let selected = self.folder_picker_selected.min(row_count.saturating_sub(1));
+        self.folder_picker_selected = selected;
+        let target = self
+            .folder_picker
+            .as_ref()
+            .map(|picker| picker.target.clone());
+        let target_name = target
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let footer = if row_count == 0 {
+            "Enter to move · Esc to close · no folders match".to_string()
+        } else {
+            "Enter to move · Esc to close · ↑↓ Home End to choose".to_string()
+        };
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|path| self.folder_picker_label(path))
+            .collect();
+        // `uniform_list` lays out only the rows on screen: a store with
+        // hundreds of folders renders a viewport, and the keyboard scrolls
+        // the selection into view.
+        let list: gpui::AnyElement = if rows.is_empty() {
+            div()
+                .px_2()
+                .py_4()
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text_faint())
+                .child("No folders.")
+                .into_any_element()
+        } else {
+            let targets = Rc::new(rows);
+            let labels = Rc::new(labels);
+            let visible = row_count.min(FOLDER_PICKER_VISIBLE_ROWS);
+            uniform_list(
+                SharedString::from("folder-picker-rows"),
+                row_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                    range
+                        .map(|index| {
+                            this.render_folder_picker_row(
+                                &targets[index],
+                                &labels[index],
+                                index,
+                                window,
+                                cx,
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.folder_picker_scroll)
+            .h(px(folder_picker_row_height() * visible as f32))
+            .flex_shrink_0()
+            .debug_selector(|| "folder-picker-rows".into())
+            .into_any_element()
+        };
+        let card = div()
+            .id("folder-picker")
+            .debug_selector(|| "folder-picker".into())
+            .role(gpui::Role::Dialog)
+            .occlude()
+            .w(px(theme::PALETTE_WIDTH))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::popup())
+            .shadow_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(theme::font_brand()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(format!("Move {target_name} to…")),
+                    )
+                    .child(
+                        div()
+                            .id("folder-picker-close")
+                            .debug_selector(|| "folder-picker-close".into())
+                            .a11y_button("Cancel")
+                            .cursor_pointer()
+                            .rounded(px(6.))
+                            .px_2()
+                            .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(theme::font_control()))
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.bg(theme::raised()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_folder_picker(window, cx);
+                            }))
+                            .child("Cancel"),
+                    ),
+            )
+            .child(
+                div()
+                    // Home/End have to win over the caret: a single-line input
+                    // binds both unconditionally and its own handler runs
+                    // before any key listener above it, so the capture phase is
+                    // the one place a Home moves the row and not the caret.
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveHome, _, cx| {
+                            this.move_folder_picker_selection(list_nav::ListKey::Home, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveEnd, _, cx| {
+                            this.move_folder_picker_selection(list_nav::ListKey::End, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => this.close_folder_picker(window, cx),
+                                "down" => {
+                                    this.move_folder_picker_selection(list_nav::ListKey::Down, cx)
+                                }
+                                "up" => {
+                                    this.move_folder_picker_selection(list_nav::ListKey::Up, cx)
+                                }
+                                "pageup" | "page_up" => {
+                                    this.move_folder_picker_selection(list_nav::ListKey::PageUp, cx)
+                                }
+                                "pagedown" | "page_down" => this
+                                    .move_folder_picker_selection(list_nav::ListKey::PageDown, cx),
+                                "enter" => this.pick_folder(window, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .child(warpui_kit_core::field::text(
+                        "folder-picker-input",
+                        &self.folder_picker_input,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("folder-picker-list-box")
+                    .debug_selector(|| "folder-picker-list".into())
+                    .max_h(px(
+                        folder_picker_row_height() * FOLDER_PICKER_VISIBLE_ROWS as f32
+                    ))
+                    .child(list),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "folder-picker-footer".into())
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_faint())
+                    .child(footer),
+            );
+        div()
+            .id("folder-picker-scrim")
+            .debug_selector(|| "folder-picker-scrim".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme::SCRIM)
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(96.))
+            .px_4()
+            .pb_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_folder_picker(window, cx);
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    /// One folder row: its store-relative path, `/` for the scope root. A
+    /// press picks it, the way Enter picks the selected row.
+    fn render_folder_picker_row(
+        &mut self,
+        path: &Path,
+        label: &str,
+        index: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let selected = index == self.folder_picker_selected;
+        let path = path.to_path_buf();
+        let a11y = format!("Move to {label}");
+        div()
+            .id(("folder-picker-row", index as u64))
+            .debug_selector(move || format!("folder-picker-row-{index}"))
+            .a11y_option(a11y, selected)
+            .cursor_pointer()
+            .rounded(px(6.))
+            .px_2()
+            .h(px(folder_picker_row_height()))
+            .flex()
+            .items_center()
+            .when(selected, |row| row.bg(theme::raised()))
+            .hover(|row| row.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.folder_picker_selected = index;
+                this.pick_folder_path(path.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(SharedString::from(theme::code_font()))
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_dim())
+                    .child(label.to_string()),
+            )
+            .into_any_element()
+    }
+
+    /// A row press: the same move the keyboard's Enter makes, with the index
+    /// already set by the row's own handler.
+    fn pick_folder_path(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.folder_picker.clone() else {
+            return;
+        };
+        // `move_entry` answers `Ok(target)` for an unchanged destination, so a
+        // folder picked as its own new home would close the card and claim a
+        // move that did not happen. Refuse it here, in the same voice
+        // `move_entry` uses for the descendant case.
+        if parent == picker.target {
+            self.notice(
+                cx,
+                NoticeKind::Error,
+                "a folder cannot be moved into itself",
+            );
+            return;
+        }
+        let was_folder = picker.target.is_dir();
+        match notes_core::move_entry(&picker.scope, &picker.target, &parent) {
+            Ok(new_path) => {
+                self.folder_picker = None;
+                self.restore_focus(window, cx);
+                self.after_path_change(&picker.target, &new_path, window, cx);
+                // picking the folder it already lives in is a no-op, not a
+                // move: closing quietly beats a toast that claims otherwise
+                if new_path != picker.target {
+                    self.notice(
+                        cx,
+                        NoticeKind::Info,
+                        if was_folder {
+                            "folder moved"
+                        } else {
+                            "note moved"
+                        },
+                    );
+                }
+            }
+            Err(err) => self.notice(cx, NoticeKind::Error, &err.to_string()),
+        }
+        cx.notify();
     }
 
     fn render_trash_dialog(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
