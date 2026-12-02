@@ -2273,11 +2273,14 @@ fn trash_dialog_restores_and_empties(cx: &mut TestAppContext) {
     assert!(alpha.join("task.md").is_file(), "the newest entry is back");
 
     click(cx, "trash-empty");
+    // Empty Trash asks first: the second press is the deed
+    click(cx, "trash-empty-confirm");
     assert!(
         warp_notes::trash::list_trash(&home.join("notes")).is_empty(),
         "Empty Trash clears the rest"
     );
-    click(cx, "trash-close");
+    // the card closes itself once the trash is empty, so the Undo the toast
+    // offers is not behind the scrim
     assert!(bounds(cx, "notes-trash-dialog").is_none());
 
     let _ = std::fs::remove_dir_all(&home);
@@ -7207,6 +7210,212 @@ fn an_unparseable_recovery_file_is_listed_not_dropped(cx: &mut TestAppContext) {
         .expect("the stray is listed");
     assert_eq!(stray.parked_at, None, "it claims no age it cannot know");
     assert_eq!(stray.note_name, "left-behind-copy.md");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Empty Trash is the one control that destroys everything at once, so it asks
+/// first: the first press arms the button (the frame draws the confirm
+/// selector) and only the second press empties. Before this, one click on
+/// `trash-empty` was already the delete.
+#[gpui::test]
+fn empty_trash_arms_before_it_empties(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-trash-arm");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    trash_open_note(cx);
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-trash");
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+
+    click(cx, "rail-settings");
+    click(cx, "settings-trash-open");
+    assert!(bounds(cx, "notes-trash-dialog").is_some());
+
+    click(cx, "trash-empty");
+    assert_eq!(
+        warp_notes::trash::list_trash(&store).len(),
+        2,
+        "the first press only arms: nothing on disk moved"
+    );
+    assert!(
+        bounds(cx, "trash-empty-confirm").is_some(),
+        "the armed control is drawn under its own selector"
+    );
+    assert!(
+        bounds(cx, "trash-empty").is_none(),
+        "the unarmed control is gone, so the two states are distinct"
+    );
+    assert!(!alpha.join("note.md").exists(), "the notes stay trashed");
+
+    click(cx, "trash-empty-confirm");
+    assert!(
+        warp_notes::trash::list_trash(&store).is_empty(),
+        "the second press is the deed"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The arm belongs to the card, not to the window: Escape, a press elsewhere
+/// in the card and closing it all disarm, so a reopened card never inherits a
+/// confirmation the user has forgotten about.
+#[gpui::test]
+fn a_disarmed_empty_trash_deletes_nothing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-trash-disarm");
+    let store = home.join("notes");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    trash_open_note(cx);
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-trash");
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+
+    click(cx, "rail-settings");
+    click(cx, "settings-trash-open");
+    click(cx, "trash-empty");
+    assert!(bounds(cx, "trash-empty-confirm").is_some());
+
+    // Escape closes the card and must take the arm with it
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(bounds(cx, "notes-trash-dialog").is_none());
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+
+    click(cx, "settings-trash-open");
+    assert!(
+        bounds(cx, "trash-empty").is_some(),
+        "a reopened card starts disarmed"
+    );
+    click(cx, "trash-empty");
+    assert_eq!(
+        warp_notes::trash::list_trash(&store).len(),
+        2,
+        "the reopened press only arms; the old arm did not survive"
+    );
+
+    // a press elsewhere in the card also disarms, without emptying
+    assert!(
+        bounds(cx, "trash-empty-confirm").is_some(),
+        "the second press armed it again"
+    );
+    let row = bounds(cx, "trash-row-0").expect("a row");
+    let press = Point::new(
+        row.origin.x + row.size.width / 2.,
+        row.origin.y + row.size.height / 2.,
+    );
+    cx.simulate_click(press, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(bounds(cx, "trash-empty").is_some(), "the arm is off again");
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+    assert!(
+        bounds(cx, "notes-trash-dialog").is_some(),
+        "a press inside the card does not close it"
+    );
+    // and the close button's path disarms too
+    click(cx, "trash-empty");
+    click(cx, "trash-close");
+    assert!(bounds(cx, "notes-trash-dialog").is_none());
+    click(cx, "settings-trash-open");
+    assert!(bounds(cx, "trash-empty").is_some());
+    click(cx, "trash-empty");
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A confirmed empty still keeps the notes: the entries are renamed into one
+/// `emptied-<epoch>` batch folder, the toast's Undo puts them back, and the
+/// dialog lists nothing while they are parked.
+#[gpui::test]
+fn emptying_the_trash_can_be_undone(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-trash-empty-undo");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    trash_open_note(cx);
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-trash");
+    assert_eq!(warp_notes::trash::list_trash(&store).len(), 2);
+
+    click(cx, "rail-settings");
+    click(cx, "settings-trash-open");
+    click(cx, "trash-empty");
+    click(cx, "trash-empty-confirm");
+    assert!(warp_notes::trash::list_trash(&store).is_empty());
+    assert!(
+        !alpha.join("note.md").exists() && !alpha.join("task.md").exists(),
+        "the emptied notes are not live"
+    );
+
+    assert!(
+        bounds(cx, "notes-toast-action").is_some(),
+        "the toast offers the undo"
+    );
+    click(cx, "notes-toast-action");
+    assert!(
+        alpha.join("note.md").is_file() && alpha.join("task.md").is_file(),
+        "the undo puts every emptied note back through restore_entry"
+    );
+    assert_eq!(
+        std::fs::read_to_string(alpha.join("note.md")).unwrap(),
+        "# Note\n\nHello **world**.\n",
+        "the payload travels with the entry"
+    );
+    assert!(
+        warp_notes::trash::list_trash(&store).is_empty(),
+        "restored entries leave the trash"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

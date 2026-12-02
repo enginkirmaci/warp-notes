@@ -7,6 +7,12 @@
 //! restore never guesses where the entry came from. The folder is hidden and
 //! every walker skips dot directories, including Warp Station's search.
 //!
+//! Emptying does not delete: the entries move, ids and all, under one
+//! `emptied-<epoch-ms>` batch folder beside them, and the Undo toast puts the
+//! batch back. A batch's id does not parse as an entry, so it is never listed
+//! in the dialog; purge treats the batch like any other aged entry, so the
+//! holding area still empties on the same 30-day policy.
+//!
 //! Trash is intentionally store-root-scoped even when the window is pinned to
 //! one repo: the containment check must accept `<store>/.warp-notes/trash`,
 //! which is outside `<store>/projects/<repo>`.
@@ -19,9 +25,20 @@ const APP_DIR: &str = ".warp-notes";
 const TRASH_DIR: &str = "trash";
 const PATH_FILE: &str = "path";
 const PAYLOAD: &str = "payload";
+/// The prefix of an emptied batch folder: `emptied-<epoch-ms>`. An entry id is
+/// `<epoch-ms>-<4hex>`, so the two never parse as each other.
+const EMPTIED_PREFIX: &str = "emptied-";
 
 /// The app's Trash retention: an entry older than this is purged on launch.
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// One Empty Trash press: the entries it parked, and the folder that holds
+/// them until the Undo toast is dismissed or purge takes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmptiedBatch {
+    pub id: String,
+    pub entries: Vec<TrashEntry>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashEntry {
@@ -65,6 +82,33 @@ fn trash_root(store_root: &Path) -> PathBuf {
 
 fn path_from_text(text: &str) -> PathBuf {
     text.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+/// The deletion stamp an entry's `<epoch>-<hex>` id carries; `None` for a
+/// batch folder or anything else this app did not write as an entry.
+fn entry_epoch(id: &str) -> Option<u128> {
+    id.split_once('-')
+        .and_then(|(stamp, _)| stamp.parse::<u128>().ok())
+}
+
+/// The stamp an emptied batch folder's `emptied-<epoch>` name carries.
+fn batch_epoch(id: &str) -> Option<u128> {
+    id.strip_prefix(EMPTIED_PREFIX)?.parse().ok()
+}
+
+/// One entry folder as `trash_entry` wrote it, or `None` while it is still
+/// incomplete (a crash between the `path` file and the payload).
+fn entry_at(dir: &Path, id: String) -> Option<TrashEntry> {
+    let deleted_at_ms = entry_epoch(&id)?;
+    let path_text = std::fs::read_to_string(dir.join(PATH_FILE)).ok()?;
+    if !dir.join(PAYLOAD).exists() {
+        return None;
+    }
+    Some(TrashEntry {
+        id,
+        path: path_from_text(&path_text),
+        deleted_at_ms,
+    })
 }
 
 /// Moves `target` into the store's Trash. The store root is deliberately a
@@ -113,6 +157,8 @@ pub fn trash_entry(store_root: &Path, target: &Path) -> anyhow::Result<TrashEntr
 
 /// Every complete entry, newest first. An id whose path file or payload is
 /// missing is not listed; purge leaves it alone rather than deleting by guess.
+/// An emptied batch is not an entry: its id is not an epoch-and-hex stamp, so
+/// `entry_at` skips it and the dialog never lists the holding area.
 pub fn list_trash(store_root: &Path) -> Vec<TrashEntry> {
     let Ok(entries) = std::fs::read_dir(trash_root(store_root)) else {
         return Vec::new();
@@ -120,24 +166,9 @@ pub fn list_trash(store_root: &Path) -> Vec<TrashEntry> {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let id = entry.file_name().to_string_lossy().to_string();
-        let Some(deleted_at_ms) = id
-            .split_once('-')
-            .and_then(|(stamp, _)| stamp.parse::<u128>().ok())
-        else {
-            continue;
-        };
-        let dir = entry.path();
-        let Ok(path_text) = std::fs::read_to_string(dir.join(PATH_FILE)) else {
-            continue;
-        };
-        if !dir.join(PAYLOAD).exists() {
-            continue;
+        if let Some(found_entry) = entry_at(&entry.path(), id) {
+            found.push(found_entry);
         }
-        found.push(TrashEntry {
-            id,
-            path: path_from_text(&path_text),
-            deleted_at_ms,
-        });
     }
     found.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at_ms));
     found
@@ -185,10 +216,9 @@ fn purge_trash_at(store_root: &Path, now_ms: u128, max_age: Duration) {
     let max_age_ms = max_age.as_millis();
     for entry in entries.flatten() {
         let id = entry.file_name().to_string_lossy().to_string();
-        let Some(deleted_at_ms) = id
-            .split_once('-')
-            .and_then(|(stamp, _)| stamp.parse::<u128>().ok())
-        else {
+        // a batch folder ages from the press that emptied it, so the holding
+        // area follows the same 30-day policy as an entry
+        let Some(deleted_at_ms) = batch_epoch(&id).or_else(|| entry_epoch(&id)) else {
             continue;
         };
         if now_ms.saturating_sub(deleted_at_ms) > max_age_ms {
@@ -197,19 +227,63 @@ fn purge_trash_at(store_root: &Path, now_ms: u128, max_age: Duration) {
     }
 }
 
-/// Empty Trash: permanent by request, with no path outside the trash root.
-pub fn empty_trash(store_root: &Path) {
-    let Ok(entries) = std::fs::read_dir(trash_root(store_root)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let _ = std::fs::remove_dir_all(path);
-        } else {
-            let _ = std::fs::remove_file(path);
+/// Empty Trash: every entry moves, ids and all, under one
+/// `emptied-<epoch-ms>` batch folder instead of being deleted. The folders are
+/// only renamed, so a batch costs one `read_dir` and one `rename` per entry,
+/// and the Undo toast can put the whole press back. An entry that will not move
+/// is left where it is and reported, so a partial empty never lies about what
+/// it kept.
+pub fn empty_trash(store_root: &Path) -> anyhow::Result<EmptiedBatch> {
+    empty_trash_at(store_root, now_millis())
+}
+
+fn empty_trash_at(store_root: &Path, now_ms: u128) -> anyhow::Result<EmptiedBatch> {
+    let root = trash_root(store_root);
+    let entries = list_trash(store_root);
+    let batch_id = format!("{EMPTIED_PREFIX}{now_ms}");
+    if entries.is_empty() {
+        return Ok(EmptiedBatch {
+            id: batch_id,
+            entries: Vec::new(),
+        });
+    }
+    let batch = root.join(&batch_id);
+    std::fs::create_dir_all(&batch)?;
+    let mut moved = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match std::fs::rename(root.join(&entry.id), batch.join(&entry.id)) {
+            Ok(()) => moved.push(entry),
+            Err(err) => tracing::warn!("could not park {} in the emptied batch: {err}", entry.id),
         }
     }
+    if moved.is_empty() {
+        // never leave an empty batch folder behind for an empty press; `remove_dir`
+        // refuses a non-empty folder, so a half-finished rename is never deleted
+        let _ = std::fs::remove_dir(&batch);
+    }
+    Ok(EmptiedBatch {
+        id: batch_id,
+        entries: moved,
+    })
+}
+
+/// Puts an emptied batch back among the live entries, so `list_trash` and
+/// `restore_entry` see it again. Returns the entries that landed; one whose
+/// folder would not move stays parked and is counted out.
+pub fn restore_emptied(store_root: &Path, batch: &EmptiedBatch) -> Vec<TrashEntry> {
+    let root = trash_root(store_root);
+    let parked = root.join(&batch.id);
+    let mut back = Vec::new();
+    for entry in &batch.entries {
+        if std::fs::rename(parked.join(&entry.id), root.join(&entry.id)).is_ok() {
+            back.push(entry.clone());
+        }
+    }
+    // an empty batch folder is the press's leftover, not an entry. `remove_dir`
+    // refuses a non-empty folder, so an entry that would not move back stays
+    // parked instead of being deleted with its batch.
+    let _ = std::fs::remove_dir(&parked);
+    back
 }
 
 fn relative_to_store(store_root: &Path, target: &Path) -> anyhow::Result<PathBuf> {
@@ -271,6 +345,10 @@ mod tests {
         std::fs::create_dir_all(note.parent().unwrap()).unwrap();
         std::fs::write(&note, "body").unwrap();
         note
+    }
+
+    fn batch_folder(root: &Path, id: &str) -> PathBuf {
+        root.join(APP_DIR).join(TRASH_DIR).join(id)
     }
 
     #[test]
@@ -362,7 +440,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let note = seed_note(&root);
         let _ = trash_entry(&root, &note).unwrap();
-        empty_trash(&root);
+        let batch = empty_trash(&root).unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert!(list_trash(&root).is_empty());
+        assert!(
+            batch_folder(&root, &batch.id).is_dir(),
+            "the press parked it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_emptied_batch_is_never_listed_and_restores_whole() {
+        let root = scratch("warp-notes-trash-batch");
+        let _ = std::fs::remove_dir_all(&root);
+        let note = seed_note(&root);
+        let other = root.join("projects/alpha/other.md");
+        std::fs::write(&other, "other body").unwrap();
+        let _ = trash_entry(&root, &note).unwrap();
+        let _ = trash_entry(&root, &other).unwrap();
+
+        let batch = empty_trash_at(&root, 1_700_000_000_000).unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.id, "emptied-1700000000000");
+        assert!(
+            list_trash(&root).is_empty(),
+            "a batch folder does not parse as an entry"
+        );
+
+        let back = restore_emptied(&root, &batch);
+        assert_eq!(back.len(), 2);
+        assert_eq!(list_trash(&root).len(), 2, "the entries are live again");
+        let listed = list_trash(&root);
+        for entry in &listed {
+            assert!(restore_entry(&root, entry).is_ok());
+        }
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "body");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other body");
+        assert!(!batch_folder(&root, &batch.id).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_ages_an_emptied_batch_like_an_entry() {
+        let root = scratch("warp-notes-trash-batch-purge");
+        let _ = std::fs::remove_dir_all(&root);
+        let note = seed_note(&root);
+        let _ = trash_entry(&root, &note).unwrap();
+        let empty_at = 1_700_000_000_000u128;
+        let batch = empty_trash_at(&root, empty_at).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        let max = Duration::from_secs(30 * 24 * 60 * 60);
+
+        purge_trash_at(&root, empty_at + day, max);
+        assert!(
+            batch_folder(&root, &batch.id).is_dir(),
+            "a recent press holds"
+        );
+
+        purge_trash_at(&root, empty_at + 31 * day, max);
+        assert!(
+            !batch_folder(&root, &batch.id).exists(),
+            "the holding area follows the same 30-day policy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emptying_an_empty_trash_leaves_no_batch_folder() {
+        let root = scratch("warp-notes-trash-batch-empty");
+        let _ = std::fs::remove_dir_all(&root);
+        let batch = empty_trash(&root).unwrap();
+        assert!(batch.entries.is_empty());
+        assert!(!batch_folder(&root, &batch.id).exists());
         assert!(list_trash(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

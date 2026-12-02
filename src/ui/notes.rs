@@ -118,6 +118,8 @@ enum NoticeAction {
         entry: crate::trash::TrashEntry,
         reopen: Option<PathBuf>,
     },
+    /// The whole Trash was emptied: the toast puts the parked batch back.
+    UndoEmptyTrash { batch: crate::trash::EmptiedBatch },
 }
 
 /// An info toast leaves on its own; an error stays longer and carries a close.
@@ -728,6 +730,11 @@ pub struct NotesPage {
     /// its own toast would draw under the scrim; a confirm in the row is the
     /// surface the user can actually reach.
     recovery_confirm: Option<PathBuf>,
+    /// Empty Trash is armed, not done: the first press only asks. The confirm
+    /// is this bool, and it is cleared by the second press, Escape, a press
+    /// elsewhere in the card, and the card's own close paths, so a reopened
+    /// card never inherits an old arm.
+    trash_empty_armed: bool,
     /// Ctrl+P quick open over the whole store.
     palette_open: bool,
     /// Bumped by every open, so a walk that lands after the card closed (or
@@ -1041,6 +1048,7 @@ impl NotesPage {
             recovery_focus: cx.focus_handle(),
             recovery_preview: None,
             recovery_confirm: None,
+            trash_empty_armed: false,
             palette_open: false,
             palette_generation: 0,
             palette_input,
@@ -2025,6 +2033,7 @@ impl NotesPage {
         self.trash_open = false;
         self.recovery_open = false;
         self.recovery_preview = None;
+        self.trash_empty_armed = false;
         self.close_shortcuts(window, cx);
         self.context_open = false;
         self.find_open = false;
@@ -2181,6 +2190,7 @@ impl NotesPage {
         self.trash_open = false;
         self.recovery_open = false;
         self.recovery_preview = None;
+        self.trash_empty_armed = false;
         self.close_shortcuts(window, cx);
         self.search_results_open = false;
         self.palette_input.update(cx, |field, cx| {
@@ -2934,6 +2944,7 @@ impl NotesPage {
         self.trash_open = false;
         self.recovery_open = false;
         self.recovery_preview = None;
+        self.trash_empty_armed = false;
         self.close_shortcuts(window, cx);
         self.search.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
@@ -3346,9 +3357,113 @@ impl NotesPage {
         self.shortcut_open = false;
         self.search_results_open = false;
         self.trash_open = true;
+        // a fresh card always starts disarmed, even if the last one was closed
+        // with the confirmation showing
+        self.trash_empty_armed = false;
         // the card takes the keys, so Escape is its own and a restore does not
         // leave focus on a row that the next frame removes
         window.focus(&self.trash_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the Trash card. Every path that hides it comes through here so
+    /// the armed confirmation can never outlive the card; disarming here, and
+    /// in `open_trash_dialog`, is what makes "reopen and press once" safe.
+    fn close_trash_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trash_open = false;
+        self.trash_empty_armed = false;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The Empty Trash press. The first one only arms: the count is worded into
+    /// the label and the button becomes the confirm. The second press parks the
+    /// entries in one batch folder and offers the Undo toast, so even the
+    /// confirmed press is recoverable for as long as the toast lives.
+    ///
+    /// The card closes on a confirmed empty: the toast sits under the scrim, so
+    /// leaving the card open would put the Undo it just offered out of reach.
+    fn press_empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = crate::trash::list_trash(&self.store_root).len();
+        if count == 0 {
+            self.trash_empty_armed = false;
+            self.notice(cx, NoticeKind::Info, "Trash is already empty");
+            cx.notify();
+            return;
+        }
+        if !self.trash_empty_armed {
+            self.trash_empty_armed = true;
+            cx.notify();
+            return;
+        }
+        self.trash_empty_armed = false;
+        match crate::trash::empty_trash(&self.store_root) {
+            Ok(batch) if batch.entries.is_empty() => {}
+            Ok(batch) => {
+                // the toast counts what actually moved, not what was listed a
+                // frame ago: a note trashed in between must not inflate it
+                let text = format!(
+                    "{} {} emptied",
+                    batch.entries.len(),
+                    note_word(batch.entries.len())
+                );
+                self.notice_with_action(
+                    cx,
+                    NoticeKind::Info,
+                    &text,
+                    Some(NoticeAction::UndoEmptyTrash { batch }),
+                );
+                self.close_trash_dialog(window, cx);
+            }
+            Err(err) => self.notice(cx, NoticeKind::Error, &format!("empty failed: {err}")),
+        }
+        // the tree is the same, but a folder row that lost its last note may
+        // not be; the card's count is re-read next frame either way
+        if let Some(scope) = self.notes_root() {
+            self.refresh_tree(&scope);
+        }
+        cx.notify();
+    }
+
+    /// The toast's Undo for an Empty Trash press: the batch's entry folders go
+    /// back among the live entries, then each one is restored through the same
+    /// `restore_entry` the per-row Restore uses. The count is what landed, so a
+    /// partial put-back is reported instead of a flat "restored".
+    fn undo_empty_trash(
+        &mut self,
+        batch: crate::trash::EmptiedBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let back = crate::trash::restore_emptied(&self.store_root, &batch);
+        let mut restored = 0usize;
+        let mut first: Option<PathBuf> = None;
+        for entry in &back {
+            if let Ok(path) = crate::trash::restore_entry(&self.store_root, entry) {
+                restored += 1;
+                first.get_or_insert(path);
+            }
+        }
+        if let Some(path) = first {
+            self.reveal_restored(&path, window, cx);
+        } else if let Some(scope) = self.notes_root() {
+            self.refresh_tree(&scope);
+        }
+        if restored == 0 {
+            self.notice(
+                cx,
+                NoticeKind::Error,
+                "the emptied notes could not be restored",
+            );
+        } else if restored == 1 {
+            self.notice(cx, NoticeKind::Info, "restored 1 note from Trash");
+        } else {
+            self.notice(
+                cx,
+                NoticeKind::Info,
+                &format!("restored {restored} notes from Trash"),
+            );
+        }
         cx.notify();
     }
 
@@ -3880,6 +3995,7 @@ impl NotesPage {
         self.search_selected = 0;
         self.palette_open = false;
         self.trash_open = false;
+        self.trash_empty_armed = false;
         cx.notify();
     }
 
@@ -4287,6 +4403,12 @@ fn collect_folder_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<
 /// The count's noun: "1 note", "7 notes".
 fn note_word(count: usize) -> &'static str {
     if count == 1 { "note" } else { "notes" }
+}
+
+/// Empty Trash's armed label: "Empty 1 item?", "Empty 3 items?". The count is
+/// in the question, so the second press says what it will take.
+fn empty_trash_label(count: usize) -> String {
+    format!("Empty {count} item{}?", if count == 1 { "" } else { "s" })
 }
 
 /// The count's noun for the rename toast: "1 link", "3 links".
@@ -5979,6 +6101,9 @@ impl NotesPage {
                             NoticeAction::UndoTrash { entry, reopen } => {
                                 this.undo_trash(entry, reopen, window, cx);
                             }
+                            NoticeAction::UndoEmptyTrash { batch } => {
+                                this.undo_empty_trash(batch, window, cx);
+                            }
                         }
                     }))
                     .child("Undo"),
@@ -6877,6 +7002,8 @@ impl NotesPage {
     fn render_trash_dialog(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let entries = crate::trash::list_trash(&self.store_root);
         let count = entries.len();
+        // the arm draws a different control; the frame is the state
+        let armed = self.trash_empty_armed;
         let now = now_ms();
         let mut list = div()
             .id("trash-list")
@@ -6965,12 +7092,22 @@ impl NotesPage {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // A press anywhere in the card but on the Empty control disarms the
+            // confirmation: the row you were about to act on is the one you
+            // pressed, so the arm belongs to the button, not the dialog.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.trash_empty_armed {
+                        this.trash_empty_armed = false;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.trash_open = false;
-                    this.restore_focus(window, cx);
-                    cx.notify();
+                    this.close_trash_dialog(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -7002,6 +7139,21 @@ impl NotesPage {
                     .child("Deleted notes stay here for 30 days, then they are purged."),
             )
             .child(list)
+            .when(self.trash_empty_armed, |card| {
+                // the arm is an instruction, not just a color: the line under
+                // the list says how to get out of it
+                card.child(
+                    div()
+                        .id("trash-empty-hint")
+                        .debug_selector(|| "trash-empty-hint".into())
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::DANGER)
+                        .child(format!(
+                            "Press “{}” to confirm. Escape or a press elsewhere cancels.",
+                            empty_trash_label(count),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -7011,8 +7163,20 @@ impl NotesPage {
                     .child(
                         div()
                             .id("trash-empty")
-                            .debug_selector(|| "trash-empty".into())
-                            .a11y_button("Empty Trash")
+                            // the armed state draws a different control, so a
+                            // probe (and a screenshot diff) can tell them apart
+                            .debug_selector(move || {
+                                if armed {
+                                    "trash-empty-confirm".into()
+                                } else {
+                                    "trash-empty".into()
+                                }
+                            })
+                            .a11y_button(if armed {
+                                empty_trash_label(count)
+                            } else {
+                                "Empty Trash".to_string()
+                            })
                             .cursor_pointer()
                             .rounded(px(6.))
                             .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
@@ -7021,13 +7185,29 @@ impl NotesPage {
                             .items_center()
                             .text_size(px(theme::font_control()))
                             .text_color(theme::DANGER)
+                            // the same tint and height as before; the armed
+                            // control fills with it so the second press reads
+                            // as the dangerous one, not as a hover
+                            .when(armed, |button| {
+                                button
+                                    .bg(theme::tint(theme::DANGER))
+                                    .border_1()
+                                    .border_color(theme::DANGER)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
                             .hover(|style| style.bg(theme::tint(theme::DANGER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                crate::trash::empty_trash(&this.store_root);
-                                this.notice(cx, NoticeKind::Info, "Trash emptied");
-                                cx.notify();
+                            // the press on this control is the arm, not "a
+                            // press elsewhere": keep it from disarming itself
+                            // on the way to the card's own handler
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.press_empty_trash(window, cx);
                             }))
-                            .child("Empty Trash"),
+                            .child(if armed {
+                                empty_trash_label(count)
+                            } else {
+                                "Empty Trash".to_string()
+                            }),
                     )
                     .child(
                         div()
@@ -7046,9 +7226,7 @@ impl NotesPage {
                             .font_weight(FontWeight::MEDIUM)
                             .hover(|style| style.opacity(0.9))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.trash_open = false;
-                                this.restore_focus(window, cx);
-                                cx.notify();
+                                this.close_trash_dialog(window, cx);
                             }))
                             .child("Close"),
                     ),
@@ -7066,9 +7244,7 @@ impl NotesPage {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.trash_open = false;
-                    this.restore_focus(window, cx);
-                    cx.notify();
+                    this.close_trash_dialog(window, cx);
                 }),
             )
             .child(card)
