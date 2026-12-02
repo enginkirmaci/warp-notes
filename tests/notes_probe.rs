@@ -4997,3 +4997,210 @@ fn search_chord_reaches_the_field_where_the_editor_swallows_ctrl_k(cx: &mut Test
     assert!(alpha.join("note.md").is_file());
     let _ = std::fs::remove_dir_all(&home);
 }
+/// Parks the live editor's caret at `at`, the way the reader leaves it before
+/// a tab switch.
+fn set_caret(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>, at: usize) {
+    cx.update(|_, cx| {
+        let editor = page.read(cx).editor_handle().clone();
+        editor.update(cx, |state, cx| state.set_selected_range(at..at, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+/// The caret a tab was left with comes back with it. `set_value` parks the
+/// selection at the note start, so without this every switch lands on line 1,
+/// column 1 — the gap this slice closes. The path is one: click, Ctrl+Tab,
+/// Ctrl+1..9, back/forward and reopening an open tab all run through
+/// `activate_tab`, which saves the outgoing caret and restores the incoming
+/// one.
+#[gpui::test]
+fn tabs_come_back_to_their_caret(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tab-caret");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // tab A is kept and its caret parks mid-word
+    double_click(cx, "note-item-note.md");
+    set_caret(cx, &page, 10);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            10..10,
+            "the probe parked A's caret mid-note"
+        );
+    });
+
+    // tab B takes a tab of its own, with a caret that differs from A's
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-open-tab");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    set_caret(cx, &page, 7);
+
+    // back through the strip: A's own caret returns, not B's
+    click(cx, "note-tab-0");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(note.clone())
+    );
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            10..10,
+            "a click on the tab comes back to A's caret"
+        );
+    });
+
+    // Ctrl+Tab / Ctrl+Shift+Tab are the same path
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            7..7,
+            "B came back to its own caret"
+        );
+    });
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 0);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_handle().read(cx).selected_range(), 10..10);
+    });
+
+    // Ctrl+1 activates by index
+    cx.simulate_keystrokes("ctrl-2");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    cx.simulate_keystrokes("ctrl-1");
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            10..10,
+            "Ctrl+1 restores A's caret"
+        );
+    });
+
+    // reopening a tab that is already open activates it in place: the early
+    // return in `open_note_inner` must leave the caret alone, not reload
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    click(cx, "note-item-note.md");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 0);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            10..10,
+            "reopening an open tab keeps the caret it already had"
+        );
+    });
+
+    // back/forward history walks the same path: the reopen above recorded
+    // note.md, so back lands on task.md's tab and forward returns
+    cx.simulate_keystrokes("alt-left");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            7..7,
+            "the history walk restores B's caret"
+        );
+    });
+    cx.simulate_keystrokes("alt-right");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 0);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_handle().read(cx).selected_range(), 10..10);
+    });
+
+    // a preview tab is the same tab: a single click plants it beside the kept
+    // one, and leaving it and coming back restores its caret too
+    click(cx, "note-item-list.md");
+    assert_eq!(page.read_with(cx, |page, _| page.active_tab_for_probe()), 1);
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_handle().read(cx).selected_range(), 0..0);
+    });
+    assert_eq!(
+        page.read_with(cx, |page, _| page.preview_tabs_for_probe()),
+        vec![false, true, false]
+    );
+    set_caret(cx, &page, 3);
+    click(cx, "note-tab-0");
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_handle().read(cx).selected_range(), 10..10);
+    });
+    click(cx, "note-tab-1");
+    page.read_with(cx, |page, cx| {
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            3..3,
+            "the preview tab comes back to its caret"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A tab that was inactive while its note changed on disk comes back with a
+/// stale byte offset; it must clamp to the new text instead of panicking.
+#[gpui::test]
+fn a_stale_tab_caret_clamps_to_the_new_text(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tab-caret-clamp");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    double_click(cx, "note-item-note.md");
+    set_caret(cx, &page, 20);
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-open-tab");
+
+    // the inactive note shrinks outside the app: 24 bytes become 4, so the
+    // remembered offset of 20 now points past the end
+    std::fs::write(&note, "# A\n").unwrap();
+    click(cx, "note-tab-0");
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_value(cx), "# A\n");
+        assert_eq!(
+            page.editor_handle().read(cx).selected_range(),
+            4..4,
+            "a stale caret clamps to the end of the new text, never panics"
+        );
+    });
+
+    // the clamped caret is what the tab now remembers, so a second round trip
+    // is stable
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.editor_handle().read(cx).selected_range(), 4..4);
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}

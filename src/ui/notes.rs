@@ -309,6 +309,14 @@ struct OpenTab {
     /// next single click takes the slot over. Opening the tab deliberately
     /// (double click, menu, link, launch) keeps it.
     preview: bool,
+    /// The caret this tab was left with, as a byte offset into the note. A
+    /// tab switch reloads the document through `set_value`, which parks the
+    /// selection at the note start, so the caret is captured on the way out
+    /// and put back afterwards. Only the caret travels: `set_value` also
+    /// clears the undo stack and returns the viewport to the top, and the kit
+    /// exposes no scroll setter, so a tab comes back at its caret rather than
+    /// at its pixel scroll or its history (the roadmap's D5 decision).
+    caret: usize,
 }
 
 /// How an open lands in the strip.
@@ -1334,6 +1342,8 @@ impl NotesPage {
             saved_meta: meta,
             conflict,
             preview: mode == OpenMode::Preview,
+            // a fresh tab starts where `set_value` parks it
+            caret: 0,
         };
         match mode {
             OpenMode::New => {
@@ -1446,6 +1456,8 @@ impl NotesPage {
         let Some(current) = self.open_note.clone() else {
             return;
         };
+        // the outgoing tab keeps its caret before anything reloads a document
+        self.capture_active_tab_caret(cx);
         let text = self.editor.read(cx).value().to_string();
         if text != self.saved_text {
             match Self::write_checked(&current, &text, self.saved_meta) {
@@ -1490,6 +1502,29 @@ impl NotesPage {
         }
     }
 
+    /// Remembers where the reader left the caret in the outgoing tab. Every
+    /// way out of a tab runs through `save_for_navigation`, so this is the
+    /// one capture point: a switch, a close, a history walk, or the preview
+    /// slot being taken over.
+    fn capture_active_tab_caret(&mut self, cx: &gpui::App) {
+        let caret = self.editor.read(cx).selected_range().end;
+        if let Some(tab) = self.open_tabs.get_mut(self.active_tab) {
+            tab.caret = caret;
+        }
+    }
+
+    /// Puts the remembered caret back after `remember_open_state` reloaded the
+    /// document. `set_selected_range` clamps the offset to the text (the note
+    /// may have changed on disk while the tab was inactive, so a stale byte
+    /// offset must never panic) and reveals the caret, which is how the view
+    /// follows it without a scroll setter. Undo history and the pixel scroll
+    /// are not restored: `set_value` clears both by design (the roadmap's D5
+    /// decision), so the caret is what a tab brings back.
+    fn restore_active_tab_caret(&mut self, caret: usize, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_selected_range(caret..caret, cx));
+    }
+
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu = None;
         if index >= self.open_tabs.len() || index == self.active_tab {
@@ -1525,6 +1560,10 @@ impl NotesPage {
             content = text;
         }
         self.remember_open_state(tab.path, baseline, content, meta, conflict, window, cx);
+        // `remember_open_state` replaced the document, which parked the caret
+        // at the note start and cleared the history; put the caret the tab was
+        // left with back, clamped to whatever the note says now
+        self.restore_active_tab_caret(tab.caret, cx);
     }
 
     fn push_history(&mut self, path: PathBuf) {
