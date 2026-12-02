@@ -119,18 +119,45 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - **Rename rewrites wikilinks** (evidence: `rewrite_links_in_scope`); a link
   that already failed to resolve is left alone, and a conflicted buffer is
   skipped rather than clobbered.
-- **The list's order is a pure re-sort, not a re-walk.** `src/ui/notes/tree.rs`
-  sorts folders before notes always, and notes by name or by `modified`
-  descending; both comparators are total (name tie-break) so a sort change
-  re-sorts the tree in hand and never touches the disk. The pinned scope keeps
-  pin order and is not sorted.
+- **The list's order is a pure re-sort, not a re-walk.**
+  `notes_store::sort_tree` is the order: folders before notes always, then
+  notes by name or by `modified` descending; both comparators are total
+  (case-insensitive name tie-break) so a sort change re-sorts the tree in
+  hand and never touches the disk. The pinned scope keeps pin order and is
+  not sorted.
+- **The page is one file per surface.** `src/ui/notes.rs` is the module root
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,tabs,dialogs,`
+  `trash,recovery,templates,titlebar,store,util,probe,notices}.rs` own their
+  surfaces. Child modules see the ancestor's private fields, so a new field
+  needs no visibility widening; only items crossing *between* sibling modules
+  get `pub(super)`. Put new work in the surface file, not back in the root.
 - **Tags come from the parser, and the filter is per window.** `src/tags.rs`
   reads inline `#tag` spans and frontmatter `tags:`; the scan re-uses search's
   caps (2000 files, 2 MiB per note) and runs on the background executor, one
-  generation at a time. A filtered note is hidden from the tree only — quick
-  open, tabs and search still reach it.
-- Still deferred, by decision: drag/drop (this gpui rev has no headless drag
-  to prove it with), note history, print, AI actions and orphan-asset cleanup.
+  generation at a time. The chips set `tag_filter` (never persisted); both the
+  filter and the order are views, so `self.tree` stays the store's own tree and
+  quick open, tabs and search still reach a note the chips hide.
+- **A drop goes through `move_entry`.** The drag payload is the entry's path
+  (never a row snapshot), so a drop moves what is on disk now. `accepts_drop`
+  refuses the entry itself, its own descendant, and **its current parent** —
+  the last one because `move_entry` answers `Ok(new_path == target)` for a
+  same-folder drop, so without the guard a no-op raises a "note moved" toast.
+  A drop into a collapsed folder expands it, or the row reads as a delete.
+  gpui's `on_drag`/`on_drop` path *is* headless-provable: press, one move past
+  the 2 px threshold, one move onto the target, release.
+- **The export walks the parser, and the escape is the boundary.**
+  `src/export.rs` renders `parse_document`'s own lines and spans into one
+  self-contained HTML page; every text node goes through `escape`, so a note
+  carrying `<script>` reads as text. There is no second markdown scanner and no
+  file-writing export.
+- **Only errors mirror to the desktop, only while the window is away.**
+  `src/notify.rs` is the pure gate over the suite's
+  `warpui_kit_platform::desktop_notify`; the focus bit comes from the existing
+  window-activation observer (no second observer, no timer), and `publish` is
+  skipped under `cx.is_test()` so no probe pops a real bubble. Settings →
+  General's switch is the only knob.
+- Still deferred, by decision: note history, print, AI actions and
+  orphan-asset cleanup.
 
 ## Do not
 

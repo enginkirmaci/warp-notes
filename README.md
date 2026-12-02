@@ -37,6 +37,14 @@ needs the usual Wayland/Vulkan development packages.
   links that named the old stem are rewritten across the open scope, through
   the editor where the buffer is open (so an unsaved note keeps its text and
   `Ctrl+Z` puts the old targets back), and the toast counts them.
+- **An order and a tag filter for the list**: the head toggles between name
+  order and newest-first, and a chip row carries every `#tag` your notes
+  declare (inline or in frontmatter) so one click narrows the tree to it. Both
+  are views over the store: a note a chip hides still opens from quick open, a
+  tab or a search hit. Dragging a note or folder onto a folder moves it.
+- **Copy for elsewhere**: the note menu copies the open buffer as Markdown or
+  as one self-contained HTML page (inline style, no scripts, no network), so a
+  note pastes into a mail or a folder and reads correctly from `file://`.
 - **Trash with Undo**: moving a note or folder to Trash is one action with an
   Undo toast. Entries stay for 30 days, and there is no permanent delete
   outside Empty Trash — which asks before it empties, and can be undone after.
@@ -59,6 +67,10 @@ needs the usual Wayland/Vulkan development packages.
   caret it was left at.
 - **A window that stays put**: it reopens where you left it, at the size you
   left it.
+- **Errors can reach the desktop**: while the window is not focused, a save
+  that failed or a note that changed on disk mirrors to the system
+  notification daemon. Settings → General turns it off; the in-app toast is
+  unaffected either way.
 
 ## Launch contract
 
