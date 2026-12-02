@@ -5544,3 +5544,274 @@ fn remembered_window_rect_reopens_the_next_launch(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+/// `Ctrl+P` used to stop at the twelfth row: both `palette_rows` branches ended
+/// in `.take(12)`, so the thirteenth match of a twenty-note query could not be
+/// reached at all. The typed list is now the whole result set in a
+/// `uniform_list`, and the selection scrolls its row into view.
+#[gpui::test]
+fn quick_open_reaches_a_match_past_the_twelfth_row(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-long");
+    let alpha = home.join("notes/projects/alpha");
+    // twenty notes that all match "rowtwo", so a query over them has more
+    // results than the old twelve-row window could show
+    let names: Vec<String> = (0..20)
+        .map(|ix| {
+            let name = format!("rowtwo-{ix:02}.md");
+            std::fs::write(alpha.join(&name), format!("# rowtwo {ix}\n")).unwrap();
+            name
+        })
+        .collect();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-p");
+    draw(cx);
+    assert!(
+        bounds(cx, "palette-card").is_some(),
+        "Ctrl+P opens the card"
+    );
+
+    set_palette(cx, &page, "rowtwo");
+    draw(cx);
+    // the typed list is the whole answer, not a dozen of it
+    let rows = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx));
+    assert!(
+        rows.len() > 12,
+        "a typed query is not capped at twelve: {} rows",
+        rows.len(),
+    );
+    assert!(
+        rows.iter().all(|path| path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("rowtwo-"))),
+        "every row is a query match",
+    );
+
+    // Down walks the selection past the twelfth row; the list scrolls with it
+    // rather than leaving the cursor off screen.
+    for _ in 0..12 {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.palette_selected_for_probe()),
+        12,
+        "twelve Downs land on the thirteenth row",
+    );
+    // the list scrolled with the selection: a row stepped past the viewport
+    // must be on screen, or the keyboard would walk through an invisible list
+    let scrolled = page.read_with(cx, |page, _| page.palette_scroll_offset_for_probe());
+    assert!(
+        scrolled.y < px(0.),
+        "the list scrolls to keep the thirteenth row in view: {scrolled:?}",
+    );
+    let selected = page.read_with(cx, |page, cx| {
+        page.palette_rows_for_probe(cx)
+            .get(page.palette_selected_for_probe())
+            .cloned()
+    });
+    let thirteenth = selected.expect("the thirteenth row exists");
+    assert_eq!(
+        thirteenth
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string()),
+        Some("rowtwo-12.md".to_string()),
+        "the scorer's order puts rowtwo-12.md thirteenth",
+    );
+    // the row is on screen: uniform_list renders only the viewport, so a row
+    // past the first screenful is drawn exactly when the selection brought it
+    // into view
+    assert!(
+        bounds(cx, "palette-row-12").is_some(),
+        "the selected thirteenth row is rendered, not clipped out of the list",
+    );
+
+    // End reaches the last match, and Enter opens the row it is on.
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    draw(cx);
+    let last_index = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx).len() - 1);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.palette_selected_for_probe()),
+        last_index,
+        "End goes to the last match",
+    );
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.palette_selected_for_probe()),
+        0,
+        "Home goes back to the first match",
+    );
+
+    // walk back to the thirteenth and open it: the note that opens is the
+    // thirteenth match, which the old cap made unreachable
+    for _ in 0..12 {
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+    }
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "palette-card").is_none(),
+        "Enter closes quick open",
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(alpha.join(names[12].clone())),
+        "Enter opens the thirteenth match, not a row the cap allowed",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A typed row shows why it matched: `fuzzy_score_spans` — the same walk that
+/// ranks the row, not a second scorer — reports the byte ranges the row marks,
+/// and the rendered row carries the darkening highlight those ranges paint.
+#[gpui::test]
+fn quick_open_marks_the_text_that_matched(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-mark");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-p");
+    draw(cx);
+    // the resting card marks nothing: there is no query to mark
+    assert!(
+        bounds(cx, "palette-marked-0").is_none(),
+        "an empty query leaves the rows unmarked",
+    );
+
+    set_palette(cx, &page, "task");
+    draw(cx);
+    assert!(bounds(cx, "palette-row-0").is_some(), "the match is listed");
+    assert!(
+        bounds(cx, "palette-marked-0").is_some(),
+        "a typed row carries the mark its match ranges paint",
+    );
+    assert!(
+        bounds(cx, "palette-row-title-0").is_some(),
+        "the title is a rendered element, so the mark lands in the frame",
+    );
+
+    // the mark is not a second opinion: the rendered row's spans are the
+    // scorer's own, and they select the query from the title
+    let marked = page.read_with(cx, |page, cx| {
+        page.palette_rows_for_probe(cx)
+            .first()
+            .map(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
+    });
+    assert_eq!(
+        marked.flatten().as_deref(),
+        Some("task.md"),
+        "the marked row is the query's best match",
+    );
+
+    // clearing the query goes back to the resting list, and the marks go with
+    // it — the row selector survives, the mark does not
+    set_palette(cx, &page, "");
+    draw(cx);
+    assert!(
+        bounds(cx, "palette-row-0").is_some(),
+        "the resting card still lists pinned and recent notes",
+    );
+    assert!(
+        bounds(cx, "palette-marked-0").is_none(),
+        "a cleared query clears the marks",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The resting card stays capped on purpose, and says so: its footer names the
+/// larger list a query reaches instead of claiming the twelve rows are the
+/// store.
+#[gpui::test]
+fn the_resting_card_footer_names_the_way_to_the_rest(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-footer");
+    let alpha = home.join("notes/projects/alpha");
+    for ix in 0..20 {
+        std::fs::write(alpha.join(format!("extra-{ix:02}.md")), "# extra\n").unwrap();
+    }
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "palette-footer").is_some(),
+        "the resting card carries the footer the hint lives in",
+    );
+    // the resting list stops at twelve even though the store is bigger
+    let rows = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx));
+    assert_eq!(rows.len(), 12, "the resting card stays at twelve rows");
+
+    // a typed query reaches every match
+    set_palette(cx, &page, "extra");
+    let rows = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx));
+    assert_eq!(rows.len(), 20, "a typed query lists every match");
+
+    let _ = std::fs::remove_dir_all(&home);
+}

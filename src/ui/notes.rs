@@ -153,6 +153,21 @@ const BACKLINK_CAP: usize = 200;
 /// the whole store".
 const CAPPED_SEARCH_LINE: &str = "Search capped: some notes were not read.";
 
+/// The rows the resting quick-open card shows: pinned and recent first, the
+/// rest of the store behind a typed query. Twelve stays here on purpose — a
+/// resting card is a glance at what you touched last, and the tree is the way
+/// through everything. A typed query has no cap: that is where a user is
+/// looking for one specific note, so every match has to be reachable.
+const PALETTE_RESTING_ROWS: usize = 12;
+
+/// How many quick-open rows fit on screen at once. The typed list holds every
+/// match and scrolls; the selection keeps its row in view.
+const PALETTE_VISIBLE_ROWS: usize = 10;
+
+/// One quick-open row: the title over its store-relative path, two fixed lines
+/// so `uniform_list` can size the whole list from one measured row.
+const PALETTE_ROW_HEIGHT: f32 = 40.;
+
 /// The popup head's shorter form: the popup is one line wide, and its head
 /// already carries the hit count.
 const CAPPED_SEARCH_WORD: &str = "some notes not read";
@@ -297,6 +312,58 @@ struct PaletteItem {
     path: PathBuf,
     title: String,
     relative: String,
+}
+
+/// One drawn quick-open row: the note, and the byte ranges of its title and
+/// store-relative path that `fuzzy_score_spans` matched. The ranges come from
+/// the same walk that ranked the row, so the mark cannot disagree with the
+/// order — and an empty query simply marks nothing.
+#[derive(Clone, Debug)]
+struct PaletteRow {
+    item: PaletteItem,
+    title_spans: Vec<std::ops::Range<usize>>,
+    relative_spans: Vec<std::ops::Range<usize>>,
+}
+
+impl PaletteRow {
+    fn unmarked(item: PaletteItem) -> Self {
+        Self {
+            item,
+            title_spans: Vec::new(),
+            relative_spans: Vec::new(),
+        }
+    }
+
+    /// The row's two lines with their match ranges marked, in the same
+    /// `StyledText` shape `highlighted_excerpt` uses for full-text hits.
+    fn marked_text(
+        window: &mut Window,
+        text: &str,
+        spans: &[std::ops::Range<usize>],
+        size: f32,
+        color: gpui::Rgba,
+    ) -> gpui::AnyElement {
+        let mut style = window.text_style();
+        style.font_size = gpui::AbsoluteLength::Pixels(px(size));
+        style.color = color.into();
+        // the row is a fixed height: a long path truncates instead of
+        // wrapping the list's uniform-row maths
+        style.white_space = gpui::WhiteSpace::Nowrap;
+        style.text_overflow = Some(gpui::TextOverflow::Truncate("…".into()));
+        let highlight = gpui::HighlightStyle {
+            background_color: Some(theme::accent_soft().into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let highlights: Vec<_> = spans
+            .iter()
+            .cloned()
+            .map(|span| (span, highlight))
+            .collect();
+        gpui::StyledText::new(text.to_string())
+            .with_default_highlights(&style, highlights)
+            .into_any_element()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -568,6 +635,9 @@ pub struct NotesPage {
     palette_input: Entity<InputState>,
     palette_items: Vec<PaletteItem>,
     palette_selected: usize,
+    /// The typed list's scroll handle: the card keeps the selection's row in
+    /// view, so a match past the twelfth is reachable by keyboard alone.
+    palette_scroll: UniformListScrollHandle,
     /// The transient toast: save/create/delete outcomes, bottom right.
     notice: Option<Notice>,
     /// The next toast's sequence number.
@@ -644,6 +714,9 @@ impl NotesPage {
         cx.subscribe(&palette_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.palette_selected = 0;
+                // the selection went back to the top, so the list must too:
+                // a kept offset would leave the new first row above the fold
+                this.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
         })
@@ -843,6 +916,7 @@ impl NotesPage {
             palette_input,
             palette_items: Vec::new(),
             palette_selected: 0,
+            palette_scroll: UniformListScrollHandle::default(),
             notice: None,
             notice_seq: 0,
             titlebar_should_move: false,
@@ -1903,6 +1977,9 @@ impl NotesPage {
         }
         self.palette_open = true;
         self.palette_selected = 0;
+        // a reopened card starts at the top of a list, not where the last one
+        // was left scrolled to
+        self.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.palette_items = order_palette_items(seeded, &self.prefs.pinned, &self.prefs.recent);
         self.prompt = None;
         self.row_menu = None;
@@ -1953,28 +2030,85 @@ impl NotesPage {
         cx.notify();
     }
 
-    fn palette_rows(&self, cx: &Context<Self>) -> Vec<PaletteItem> {
+    /// What the card lists right now, and the query that shaped it.
+    ///
+    /// A typed query is not capped: a user who typed a word is looking for one
+    /// note, and the thirteenth match has to be reachable. A resting card
+    /// stops at [`PALETTE_RESTING_ROWS`] because it is a glance at what you
+    /// touched last — the footer says how many more a query would find.
+    fn palette_matches(&self, cx: &App) -> (Vec<PaletteRow>, String) {
         let query = self.palette_input.read(cx).value().trim().to_lowercase();
         if query.is_empty() {
-            return self.palette_items.iter().take(12).cloned().collect();
+            let rows = self
+                .palette_items
+                .iter()
+                .take(PALETTE_RESTING_ROWS)
+                .cloned()
+                .map(PaletteRow::unmarked)
+                .collect();
+            return (rows, query);
         }
-        let mut rows: Vec<(i32, PaletteItem)> = Vec::new();
+        let mut rows: Vec<(i32, PaletteRow)> = Vec::new();
         for item in &self.palette_items {
-            let score = fuzzy_score(&query, &item.title)
+            // one walk per field: the score and its spans cannot disagree, so
+            // the marking always explains the ranking that put the row here
+            let title = fuzzy_score_spans(&query, &item.title);
+            let relative = fuzzy_score_spans(&query, &item.relative);
+            let score = title
+                .as_ref()
+                .map(|(score, _)| *score)
                 .into_iter()
-                .chain(fuzzy_score(&query, &item.relative))
+                .chain(relative.as_ref().map(|(score, _)| *score))
                 .max();
-            if let Some(score) = score {
-                rows.push((score, item.clone()));
-            }
+            let Some(score) = score else {
+                continue;
+            };
+            rows.push((
+                score,
+                PaletteRow {
+                    item: item.clone(),
+                    title_spans: title.map(|(_, spans)| spans).unwrap_or_default(),
+                    relative_spans: relative.map(|(_, spans)| spans).unwrap_or_default(),
+                },
+            ));
         }
         rows.sort_by(|left, right| {
             right
                 .0
                 .cmp(&left.0)
-                .then_with(|| left.1.relative.cmp(&right.1.relative))
+                .then_with(|| left.1.item.relative.cmp(&right.1.item.relative))
         });
-        rows.into_iter().map(|(_, item)| item).take(12).collect()
+        (rows.into_iter().map(|(_, row)| row).collect(), query)
+    }
+
+    fn palette_rows(&self, cx: &App) -> Vec<PaletteItem> {
+        self.palette_matches(cx)
+            .0
+            .into_iter()
+            .map(|row| row.item)
+            .collect()
+    }
+
+    /// Moves the quick-open selection the way every list in the app moves its
+    /// cursor — `list_nav::step` over the row count, so arrows clamp and Home
+    /// and End reach the ends — and asks the list's scroll handle to keep the
+    /// row on screen.
+    fn move_palette_selection(&mut self, key: list_nav::ListKey, cx: &mut Context<Self>) {
+        let count = self.palette_rows(cx).len();
+        if count == 0 {
+            return;
+        }
+        let next = list_nav::step(
+            Some(self.palette_selected),
+            count,
+            key,
+            PALETTE_VISIBLE_ROWS,
+        )
+        .unwrap_or(self.palette_selected);
+        self.palette_selected = next;
+        self.palette_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
     fn open_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3387,6 +3521,30 @@ impl NotesPage {
         &self.palette_input
     }
 
+    /// Every row the card would list for the current query, unclipped — for
+    /// the probe that proves a match past the twelfth is reachable.
+    #[doc(hidden)]
+    pub fn palette_rows_for_probe(&self, cx: &App) -> Vec<PathBuf> {
+        self.palette_rows(cx)
+            .into_iter()
+            .map(|item| item.path)
+            .collect()
+    }
+
+    /// The selected row's index, and how many rows the card holds — for the
+    /// probe that walks the selection past the first screenful.
+    #[doc(hidden)]
+    pub fn palette_selected_for_probe(&self) -> usize {
+        self.palette_selected
+    }
+
+    /// The typed list's scroll offset — for the probe that checks a stepped
+    /// row is actually brought into view, not just selected.
+    #[doc(hidden)]
+    pub fn palette_scroll_offset_for_probe(&self) -> gpui::Point<gpui::Pixels> {
+        self.palette_scroll.0.borrow().base_handle.offset()
+    }
+
     /// The settled repo scope — for headless scope-drop probes.
     #[doc(hidden)]
     pub fn notes_scope_for_probe(&self) -> Option<String> {
@@ -3639,18 +3797,27 @@ fn order_palette_items(
     ordered
 }
 
-fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+/// The quick-open score, and the byte ranges of `candidate` the score came
+/// from — one walk, so the row's marking cannot disagree with the ordering
+/// that put it there. A second scorer for the highlight would drift.
+///
+/// A candidate whose lowercase form changes byte length gets no ranges: the
+/// walk indexes the folded string, so those offsets would land on the wrong
+/// bytes of the original (the same guard `match_ranges` uses).
+fn fuzzy_score_spans(query: &str, candidate: &str) -> Option<(i32, Vec<std::ops::Range<usize>>)> {
     if query.is_empty() {
-        return Some(0);
+        return Some((0, Vec::new()));
     }
     let query = query.to_lowercase();
-    let candidate = candidate.to_lowercase();
+    let folded = candidate.to_lowercase();
+    let aligned = folded.len() == candidate.len();
     let mut query_chars = query.chars();
     let mut wanted = query_chars.next()?;
     let mut score = 0i32;
     let mut streak = 0i32;
     let mut matched = 0usize;
-    for (index, ch) in candidate.chars().enumerate() {
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, (offset, ch)) in folded.char_indices().enumerate() {
         if ch != wanted {
             streak = 0;
             continue;
@@ -3658,7 +3825,7 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         score += 10 + streak * 6;
         let boundary = index == 0
             || matches!(
-                candidate.chars().nth(index.saturating_sub(1)),
+                folded.chars().nth(index.saturating_sub(1)),
                 Some('/' | '\\' | ' ' | '_' | '-' | '.')
             );
         if boundary {
@@ -3666,16 +3833,32 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
         }
         streak += 1;
         matched += 1;
+        if aligned {
+            let end = offset + ch.len_utf8();
+            // a run of matched characters marks as one span, not three
+            match spans.last_mut() {
+                Some(last) if last.end == offset => last.end = end,
+                _ => spans.push(offset..end),
+            }
+        }
         let Some(next) = query_chars.next() else {
             break;
         };
         wanted = next;
     }
     if matched == query.chars().count() {
-        Some(score - candidate.len() as i32 / 8)
+        Some((score - folded.len() as i32 / 8, spans))
     } else {
         None
     }
+}
+
+/// The score alone, for callers that only order: the palette wants the spans
+/// too, so it calls [`fuzzy_score_spans`] directly. Kept for the scorer's own
+/// tests, which read better without destructuring a pair.
+#[cfg(test)]
+fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    fuzzy_score_spans(query, candidate).map(|(score, _)| score)
 }
 
 fn find_tree_item(
@@ -5692,63 +5875,62 @@ impl NotesPage {
     }
 
     fn render_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let rows = self.palette_rows(cx);
+        let (rows, query) = self.palette_matches(cx);
         let row_count = rows.len();
         let selected = self.palette_selected.min(row_count.saturating_sub(1));
         self.palette_selected = selected;
-        let mut list = div().flex().flex_col().gap_0p5();
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_4()
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::text_faint())
-                    .child("No notes."),
-            );
-        }
-        for (index, item) in rows.iter().enumerate() {
-            let path = item.path.clone();
-            list = list.child(
-                div()
-                    .id(("palette-row", index as u64))
-                    .debug_selector(move || format!("palette-row-{index}"))
-                    .a11y_button(format!("{} — {}", item.title, item.relative))
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .px_2()
-                    .py_1p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .when(index == selected, |row| row.bg(theme::raised()))
-                    .hover(|row| row.bg(theme::raised()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.palette_selected = index;
-                        this.open_note_anywhere(path.clone(), window, cx);
-                        this.palette_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::font_body()))
-                            .text_color(theme::text())
-                            .child(item.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::font_meta()))
-                            .text_color(theme::text_faint())
-                            .child(item.relative.clone()),
-                    ),
-            );
-        }
+        // the resting card is capped by design; a typed query is not. The
+        // footer has to tell the two apart instead of claiming one thing for
+        // both, and `total` is every note this open offered.
+        let total = self.palette_items.len();
+        let footer = if query.is_empty() {
+            if total > row_count {
+                format!(
+                    "Enter to open · Esc to close · pinned and recent first · \
+                     type to search all {total} {}",
+                    note_word(total)
+                )
+            } else {
+                "Enter to open · Esc to close · pinned and recent first".to_string()
+            }
+        } else if row_count == 0 {
+            "Enter to open · Esc to close · no notes match".to_string()
+        } else {
+            format!(
+                "Enter to open · Esc to close · {} {} matching \"{query}\"",
+                row_count,
+                note_word(row_count)
+            )
+        };
+        // `uniform_list` lays out only the rows on screen: a typed query over
+        // a big store renders a viewport, not every match, and the keyboard
+        // scrolls the selection into view.
+        let list: gpui::AnyElement = if rows.is_empty() {
+            div()
+                .px_2()
+                .py_4()
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text_faint())
+                .child("No notes.")
+                .into_any_element()
+        } else {
+            let rows = Rc::new(rows);
+            let visible = row_count.min(PALETTE_VISIBLE_ROWS);
+            uniform_list(
+                SharedString::from("palette-rows"),
+                row_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                    range
+                        .map(|index| this.render_palette_row(&rows[index], index, window, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.palette_scroll)
+            .h(px(theme::scaled(PALETTE_ROW_HEIGHT) * visible as f32))
+            .flex_shrink_0()
+            .debug_selector(|| "palette-rows".into())
+            .into_any_element()
+        };
         let card = div()
             .id("palette-card")
             .debug_selector(|| "palette-card".into())
@@ -5767,20 +5949,37 @@ impl NotesPage {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    // Home/End have to win over the caret: a single-line input
+                    // binds both unconditionally (up/down it binds only when
+                    // multi-line, which is why those already reached the card)
+                    // and its own handler runs before any key listener above
+                    // it. An action capture on this wrapper is the one phase
+                    // that comes first, and stopping there keeps the caret
+                    // still — a Home that moved the caret as well as the row
+                    // would be two selections moving at once.
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveHome, _, cx| {
+                            this.move_palette_selection(list_nav::ListKey::Home, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::component::input::MoveEnd, _, cx| {
+                            this.move_palette_selection(list_nav::ListKey::End, cx);
+                            cx.stop_propagation();
+                        },
+                    ))
                     .on_key_down(cx.listener(
                         move |this, event: &gpui::KeyDownEvent, window, cx| {
                             match event.keystroke.key.as_str() {
                                 "escape" => this.close_palette(window, cx),
-                                "down" => {
-                                    if row_count > 0 {
-                                        this.palette_selected =
-                                            (this.palette_selected + 1).min(row_count - 1);
-                                        cx.notify();
-                                    }
+                                "down" => this.move_palette_selection(list_nav::ListKey::Down, cx),
+                                "up" => this.move_palette_selection(list_nav::ListKey::Up, cx),
+                                "pageup" | "page_up" => {
+                                    this.move_palette_selection(list_nav::ListKey::PageUp, cx)
                                 }
-                                "up" => {
-                                    this.palette_selected = this.palette_selected.saturating_sub(1);
-                                    cx.notify();
+                                "pagedown" | "page_down" => {
+                                    this.move_palette_selection(list_nav::ListKey::PageDown, cx)
                                 }
                                 "enter" => {
                                     if event.keystroke.modifiers.control {
@@ -5803,16 +6002,19 @@ impl NotesPage {
             )
             .child(
                 div()
-                    .id("palette-list")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
+                    .id("palette-list-box")
+                    .debug_selector(|| "palette-list".into())
+                    .max_h(px(
+                        theme::scaled(PALETTE_ROW_HEIGHT) * PALETTE_VISIBLE_ROWS as f32
+                    ))
                     .child(list),
             )
             .child(
                 div()
+                    .debug_selector(|| "palette-footer".into())
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_faint())
-                    .child("Enter to open · Esc to close · pinned and recent first"),
+                    .child(footer),
             );
         div()
             .id("palette-scrim")
@@ -5834,6 +6036,88 @@ impl NotesPage {
                 }),
             )
             .child(card)
+            .into_any_element()
+    }
+
+    /// One quick-open row: the title over its store-relative path, both
+    /// marked where the query matched. Two fixed lines, so the list can size
+    /// the whole column from one measured row.
+    fn render_palette_row(
+        &mut self,
+        row: &PaletteRow,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let selected = index == self.palette_selected;
+        let path = row.item.path.clone();
+        let title = PaletteRow::marked_text(
+            window,
+            &row.item.title,
+            &row.title_spans,
+            theme::font_body(),
+            theme::text(),
+        );
+        let relative = PaletteRow::marked_text(
+            window,
+            &row.item.relative,
+            &row.relative_spans,
+            theme::font_meta(),
+            theme::text_faint(),
+        );
+        let title_selector = format!("palette-row-title-{index}");
+        let relative_selector = format!("palette-row-relative-{index}");
+        let marked_selector = format!("palette-marked-{index}");
+        let a11y = format!("{} — {}", row.item.title, row.item.relative);
+        // a mark is painted text, not an element, so a row that has one
+        // carries a zero-size marker too: that is what a headless probe (and
+        // the next reader) can actually find in the frame
+        let marked = !row.title_spans.is_empty() || !row.relative_spans.is_empty();
+        div()
+            .id(("palette-row", index as u64))
+            .debug_selector(move || format!("palette-row-{index}"))
+            .a11y_button(a11y)
+            .cursor_pointer()
+            // the marked marker below is positioned against this row
+            .relative()
+            .rounded(px(6.))
+            .px_2()
+            .h(px(theme::scaled(PALETTE_ROW_HEIGHT)))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .when(selected, |row| row.bg(theme::raised()))
+            .hover(|row| row.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.palette_selected = index;
+                this.open_note_anywhere(path.clone(), window, cx);
+                this.palette_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .debug_selector(move || title_selector.clone())
+                    .w_full()
+                    .min_w_0()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .debug_selector(move || relative_selector.clone())
+                    .w_full()
+                    .min_w_0()
+                    .child(relative),
+            )
+            .when(marked, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(0.))
+                        .debug_selector(move || marked_selector.clone()),
+                )
+            })
             .into_any_element()
     }
 
@@ -8373,6 +8657,34 @@ mod tests {
         assert!(fuzzy_score("pn", "projects/note.md").is_some());
         assert!(fuzzy_score("NOTE", "projects/note.md").is_some());
         assert!(fuzzy_score("zzz", "projects/note.md").is_none());
+    }
+
+    #[test]
+    fn the_scorer_reports_the_spans_it_matched() {
+        let (_, spans) = super::fuzzy_score_spans("task", "task.md").expect("a prefix match");
+        assert_eq!(
+            spans,
+            vec![0..4],
+            "a contiguous match is one marked run, not four"
+        );
+        assert_eq!(&"task.md"[spans[0].clone()], "task", "the span's own bytes");
+
+        // a scattered subsequence marks each matched character separately, so
+        // the row shows why "pn" found "projects/note.md"
+        let (_, scattered) =
+            super::fuzzy_score_spans("pn", "projects/note.md").expect("a subsequence match");
+        let marked: Vec<&str> = scattered
+            .iter()
+            .map(|span| &"projects/note.md"[span.clone()])
+            .collect();
+        assert_eq!(marked, vec!["p", "n"]);
+
+        // the empty query marks nothing, and a miss reports nothing at all
+        assert_eq!(
+            super::fuzzy_score_spans("", "task.md").map(|(_, spans)| spans),
+            Some(Vec::new())
+        );
+        assert!(super::fuzzy_score_spans("zzz", "task.md").is_none());
     }
 
     #[test]
