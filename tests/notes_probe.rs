@@ -5903,3 +5903,202 @@ fn quick_open_rows_do_not_overlap(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// "New from template…" seeds the create form's name field with the template's
+/// stem and its body with the rendered template: the note on disk is the
+/// template with the title, date and time filled in, in the folder the plain
+/// new note lands in.
+#[gpui::test]
+fn new_from_template_uses_the_template_body(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-template-body");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let templates = store.join(".warp-notes/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(
+        templates.join("brief.md"),
+        "# {{title}}\n\nopened {{date}} at {{time}}\n",
+    )
+    .unwrap();
+    // a dot file and a non-markdown file are not templates the menu offers
+    std::fs::write(templates.join(".hidden.md"), "# hidden\n").unwrap();
+    std::fs::write(templates.join("notes.txt"), "# text\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // the row menu lists the picker beside the plain verbs
+    click_str(cx, "note-actions-note.md");
+    assert!(
+        bounds(cx, "notes-menu-new-from-template").is_some(),
+        "the row menu offers the templates",
+    );
+    click(cx, "notes-menu-new-from-template");
+    assert!(
+        bounds(cx, "notes-template-brief").is_some(),
+        "the picker lists the store's templates by stem",
+    );
+    assert!(
+        bounds(cx, "notes-template-.hidden").is_none(),
+        "a dot file is not a template row",
+    );
+    click_str(cx, "notes-template-brief");
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "picking a template opens the create form",
+    );
+    let name_handle = page.read_with(cx, |page, _| page.create_name_input_handle().clone());
+    assert_eq!(
+        cx.update(|_, cx| name_handle.read(cx).value().to_string()),
+        "brief",
+        "the form's name field starts from the template's stem",
+    );
+
+    // the store's hidden folder is never a row in the tree
+    assert!(
+        bounds(cx, "note-item-.warp-notes").is_none(),
+        "the templates folder stays out of the tree",
+    );
+
+    // Enter in the armed name field is the form's submit, same as Ctrl+N's
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let created = alpha.join("brief.md");
+    assert!(created.is_file(), "the note landed in the pinned repo");
+    let body = std::fs::read_to_string(&created).unwrap();
+    assert!(
+        body.starts_with("# brief\n\nopened "),
+        "the template rendered the title: {body:?}",
+    );
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(
+        body.contains(&today) && body.contains(" at "),
+        "the template rendered the clock: {body:?}",
+    );
+    assert!(
+        !body.contains("{{"),
+        "no placeholder survives the render: {body:?}",
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created),
+        "the new note opens",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// "Today's note" creates `<scope>/journal/<today>.md` on the first press and
+/// opens the same file on the second — while an existing daily note keeps the
+/// bytes (and the mtime) the user last wrote.
+#[gpui::test]
+fn todays_note_creates_then_reopens(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-daily");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let templates = store.join(".warp-notes/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(
+        templates.join("daily.md"),
+        "# {{title}}\n\njournal {{date}}\n",
+    )
+    .unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // the row menu carries the day next to the create verbs
+    click_str(cx, "note-actions-note.md");
+    assert!(
+        bounds(cx, "notes-menu-todays-note").is_some(),
+        "the row menu offers today's note",
+    );
+    click(cx, "notes-menu-todays-note");
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // a pinned repo keeps its days in its own folder, not the store's
+    let daily = alpha.join("journal").join(format!("{today}.md"));
+    assert!(
+        daily.is_file(),
+        "the first press created the day under the pinned repo: {daily:?}",
+    );
+    let opened = page.read_with(cx, |page, _| page.open_note_path());
+    assert_eq!(opened, Some(daily.clone()), "the day opens");
+    let first = std::fs::read_to_string(&daily).unwrap();
+    assert!(
+        first.starts_with(&format!("# {today}")) && first.contains(&format!("journal {today}")),
+        "the daily template rendered with the day as its title: {first:?}",
+    );
+
+    // the user writes into the day; the second press must not touch that
+    std::fs::write(&daily, "# my day\n\nkept\n").unwrap();
+    let before = std::fs::metadata(&daily).unwrap().modified().unwrap();
+    let written = std::fs::read_to_string(&daily).unwrap();
+
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-todays-note");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(daily.clone()),
+        "the second press opens the same note",
+    );
+    assert_eq!(
+        std::fs::read_to_string(&daily).unwrap(),
+        written,
+        "the second press does not rewrite the existing day",
+    );
+    assert_eq!(
+        std::fs::metadata(&daily).unwrap().modified().unwrap(),
+        before,
+        "the file was never touched, so its mtime is unchanged",
+    );
+    assert_eq!(
+        std::fs::read_dir(alpha.join("journal"))
+            .map(|entries| entries.filter_map(|e| e.ok()).count())
+            .unwrap_or_default(),
+        1,
+        "one day, one note",
+    );
+
+    // the list head's plus keeps its one-click form and carries the same two
+    // ways to start a note in a caret beside it, so the day is reachable
+    // without a row to right-click
+    click(cx, "note-new-menu");
+    assert!(
+        bounds(cx, "notes-menu-head-new-from-template").is_some(),
+        "the head menu offers the templates",
+    );
+    assert!(
+        bounds(cx, "notes-menu-head-todays-note").is_some(),
+        "the head menu offers the day",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

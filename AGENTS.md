@@ -39,6 +39,19 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 - Trash lives at `<store>/.warp-notes/trash/`, holds a `path` file and the
   moved `payload`, is skipped by every walker, and purges entries older than 30
   days on launch. **Removal goes through the Trash first.**
+- Templates live at `<store>/.warp-notes/templates/*.md` — hidden the same way,
+  so no walker lists them as notes. `src/templates.rs` owns the folder, the
+  listing and the pure renderer: `{{date}}`, `{{time}}` and `{{title}}` are
+  substituted in one left-to-right pass, and `render_template`/`daily_path`
+  take the clock's answer as an argument (`today()` is the only `chrono::Local`
+  read) so both are unit-tested without waiting for a date.
+  "New from template…" opens the create form with the template recorded and
+  writes the rendered body after `create_note` succeeded — never into a file
+  that already exists.
+- The daily note is `<scope>/journal/YYYY-MM-DD.md`, where the scope is the
+  whole store or the pinned repo's folder. `daily.md` seeds a fresh one, else
+  the day starts as `# YYYY-MM-DD`. `open_todays_note` tests `is_file()` first,
+  so a second press the same day is a plain open and never rewrites the day.
 - `paths::migrate_legacy_layout()` runs before logging and marks its scan
   one-shot; name collisions keep both sides and retry on the next start.
 - `AppPaths::config_dir()` is the app's settings folder, **not** the store.
