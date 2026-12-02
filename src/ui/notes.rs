@@ -3335,6 +3335,11 @@ impl NotesPage {
         };
         self.prompt_input.update(cx, |field, cx| {
             field.set_value(prefill, window, cx);
+            // a single-line field parks the caret at the end of a value it is
+            // given, so typing would append to the name being renamed
+            // ("Welcome" + "Readme" = "WelcomeReadme"): select it, the way a
+            // rename field is expected to arrive
+            field.select_all(window, cx);
             field.focus(window, cx);
         });
         self.prompt = Some(PromptState { kind, target });

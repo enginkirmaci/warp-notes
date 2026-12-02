@@ -6719,3 +6719,59 @@ fn moving_the_open_note_keeps_the_buffer_clean(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The rename field arrives with the old name selected, so typing replaces it
+/// instead of appending to it.
+///
+/// `set_value` follows HTML `<input>`: a single-line field parks the caret at
+/// the end. F2 on `Welcome.md` therefore turned a typed `Readme` into
+/// `WelcomeReadme.md` — and the same wart in the template prefill made
+/// `meeting` + `Standup` into `meetingStandup.md`. Both prefills now select
+/// what they put in the field.
+#[gpui::test]
+fn the_rename_prompt_selects_the_name_it_prefills(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-rename-select");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("ctrl-shift-e f2");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let field = page.read_with(cx, |page, _| page.prompt_input_handle().clone());
+    assert_eq!(
+        cx.update(|_, cx| field.read(cx).selected_range().clone()),
+        0.."note".len(),
+        "the old name is selected, so typing replaces it",
+    );
+    cx.simulate_keystrokes("renamed");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| field.read(cx).value().to_string()),
+        "renamed",
+        "typing over the prefill does not append to the old name",
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(alpha.join("renamed.md").is_file());
+    assert!(!alpha.join("noterenamed.md").exists());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
