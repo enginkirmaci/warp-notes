@@ -5968,6 +5968,15 @@ fn new_from_template_uses_the_template_body(cx: &mut TestAppContext) {
         "brief",
         "the form's name field starts from the template's stem",
     );
+    // The prefill is selected, not merely placed: a single-line field parks
+    // the caret at the end of a value it is given, so typing used to append to
+    // the template's name ("briefStandup.md") instead of replacing it.
+    let selected = cx.update(|_, cx| name_handle.read(cx).selected_range().clone());
+    assert_eq!(
+        selected,
+        0.."brief".len(),
+        "the template's stem is selected so typing replaces it",
+    );
 
     // the store's hidden folder is never a row in the tree
     assert!(
@@ -5975,15 +5984,25 @@ fn new_from_template_uses_the_template_body(cx: &mut TestAppContext) {
         "the templates folder stays out of the tree",
     );
 
+    // typing replaces the selection instead of appending to it
+    cx.simulate_keystrokes("standup");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.update(|_, cx| name_handle.read(cx).value().to_string()),
+        "standup",
+        "typing over the prefill replaces the template's name",
+    );
+
     // Enter in the armed name field is the form's submit, same as Ctrl+N's
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
-    let created = alpha.join("brief.md");
+    let created = alpha.join("standup.md");
     assert!(created.is_file(), "the note landed in the pinned repo");
     let body = std::fs::read_to_string(&created).unwrap();
     assert!(
-        body.starts_with("# brief\n\nopened "),
+        body.starts_with("# standup\n\nopened "),
         "the template rendered the title: {body:?}",
     );
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -6630,6 +6649,72 @@ fn the_move_picker_keeps_its_selection_in_view(cx: &mut TestAppContext) {
         page.read_with(cx, |page, _| page.folder_picker_selected_for_probe()),
         0,
         "Home goes back to the scope root",
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Moving the open note must not look like an external edit: the tab follows
+/// the new path and the buffer stays clean, so no conflict bar appears.
+///
+/// The first cut of the folder picker moved the file and updated `open_note`,
+/// and the next store poll then compared the *old* baseline with the new
+/// file's metadata and raised "changed on disk" over a note the user had just
+/// moved themselves — visible in a capture, invisible to a probe that only
+/// read the path.
+#[gpui::test]
+fn moving_the_open_note_keeps_the_buffer_clean(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-move-conflict");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::create_dir_all(alpha.join("archive")).unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-move");
+    set_folder_picker(cx, &page, "archive");
+    click(cx, "folder-picker-row-0");
+
+    let moved = alpha.join("archive/note.md");
+    assert!(moved.is_file(), "the move landed on disk");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(moved.clone()),
+        "the tab followed the move",
+    );
+    // the note was not touched by anyone else, so the editor must not claim a
+    // conflict: that is the difference between a move and an external edit
+    assert!(
+        bounds(cx, "note-conflict").is_none(),
+        "a move the user made is not a changed-on-disk conflict",
+    );
+    // ...and the next store poll, which is where the false conflict surfaced,
+    // still finds nothing to complain about
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.update(|window, cx| {
+        page.update(cx, |page, cx| page.refresh_from_disk_for_probe(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-conflict").is_none(),
+        "a poll after the move still sees a clean buffer",
     );
 
     let _ = std::fs::remove_dir_all(&home);

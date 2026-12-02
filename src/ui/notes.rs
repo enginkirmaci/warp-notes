@@ -2981,7 +2981,12 @@ impl NotesPage {
         self.open_create_form(window, cx);
         self.create_template = Some(template.path.clone());
         self.create_name.update(cx, |field, cx| {
-            field.set_value(template.name.clone(), window, cx)
+            field.set_value(template.name.clone(), window, cx);
+            // a single-line field parks the caret at the end of a value it is
+            // given, so typing would append to the template's name
+            // ("meetingStandup"): select it instead, the way a rename prefills
+            // its field — the template's name is a suggestion, not a prefix
+            field.select_all(window, cx);
         });
         cx.notify();
     }
@@ -3516,10 +3521,15 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // `rewrite_path` answers `new` for the entry itself; splicing an empty
+        // relative onto the destination instead left a trailing separator
+        // (`archive/note.md/`), which no `stat` resolves — the next store poll
+        // read that as "deleted on disk" and raised a conflict over a note the
+        // user had just moved.
         if let Some(open) = self.open_note.clone()
-            && let Ok(relative) = open.strip_prefix(old)
+            && open.starts_with(old)
         {
-            let updated = new.join(relative);
+            let updated = rewrite_path(&open, old, new);
             self.open_note = Some(updated.clone());
             self.saved_meta = notes_core::note_meta(&updated);
             self.prefs.open_note = Some(store_relative(&self.store_root, &updated));
