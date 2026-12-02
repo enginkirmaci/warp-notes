@@ -7551,3 +7551,654 @@ fn the_desktop_notices_switch_lands_in_the_prefs_file(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Writes a note and stamps its mtime, so the two sort orders can disagree
+/// deterministically (a sleep would make the probe slow and flaky).
+fn stamp_note(path: &std::path::Path, text: &str, secs: u64) {
+    std::fs::write(path, text).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+/// The names of the rows the list draws, in draw order — name and kind, so a
+/// probe can prove the folders never move below a note.
+fn drawn_row_names(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>) -> Vec<String> {
+    page.read_with(cx, |page, _| {
+        page.drawn_rows_for_probe()
+            .into_iter()
+            .map(|(path, is_folder)| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if is_folder { format!("{name}/") } else { name }
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn the_tree_sorts_by_name_or_newest_first(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-sort");
+    let alpha = home.join("notes/projects/alpha");
+    // a controlled tree: two folders that sort after the notes by name, and
+    // three notes whose name order and mtime order are exact opposites
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(alpha.join("aaa-folder")).unwrap();
+    std::fs::create_dir_all(alpha.join("zzz-folder")).unwrap();
+    std::fs::write(alpha.join("zzz-folder/inner.md"), "# Inner\n").unwrap();
+    stamp_note(&alpha.join("aaa-old.md"), "# Old\n", 1_000);
+    stamp_note(&alpha.join("mmm-mid.md"), "# Mid\n", 2_000);
+    stamp_note(&alpha.join("zzz-new.md"), "# New\n", 3_000);
+    // a folder's own children follow the same key
+    stamp_note(&alpha.join("aaa-folder/a-inner.md"), "# A\n", 1_000);
+    stamp_note(&alpha.join("aaa-folder/z-inner.md"), "# Z\n", 3_000);
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    assert_eq!(
+        page.read_with(cx, |page, _| page.note_sort_for_probe()),
+        "name",
+        "a fresh window draws the store's own order"
+    );
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec![
+            "aaa-folder/",
+            "zzz-folder/",
+            "aaa-old.md",
+            "mmm-mid.md",
+            "zzz-new.md"
+        ],
+        "folders lead by name, then the notes by name"
+    );
+    // the collapsed folders' children are still sorted: the drawn tree holds
+    // them in the same order
+    assert_eq!(
+        page.read_with(cx, |page, _| {
+            page.drawn_note_rows_for_probe()
+                .into_iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .filter(|path| path.contains("aaa-folder"))
+                .collect::<Vec<_>>()
+        }),
+        vec![
+            alpha
+                .join("aaa-folder/a-inner.md")
+                .to_string_lossy()
+                .to_string(),
+            alpha
+                .join("aaa-folder/z-inner.md")
+                .to_string_lossy()
+                .to_string(),
+        ],
+        "a folder's children are sorted too"
+    );
+
+    // the control: newest first
+    click(cx, "notes-list-sort-modified");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.note_sort_for_probe()),
+        "modified"
+    );
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec![
+            "aaa-folder/",
+            "zzz-folder/",
+            "zzz-new.md",
+            "mmm-mid.md",
+            "aaa-old.md"
+        ],
+        "the notes flip to newest first and the folders stay above them"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| {
+            page.drawn_note_rows_for_probe()
+                .into_iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .filter(|path| path.contains("aaa-folder"))
+                .collect::<Vec<_>>()
+        }),
+        vec![
+            alpha
+                .join("aaa-folder/z-inner.md")
+                .to_string_lossy()
+                .to_string(),
+            alpha
+                .join("aaa-folder/a-inner.md")
+                .to_string_lossy()
+                .to_string(),
+        ],
+        "the children flipped with the rest"
+    );
+
+    // the choice is the prefs': the next launch draws the same order
+    let saved = warp_notes::ui_prefs::UiPrefs::load();
+    assert_eq!(saved.sort, "modified", "the choice wrote through");
+    assert!(
+        bounds(cx, "notes-list-sort").is_some(),
+        "the sort control is in the list head"
+    );
+    assert!(
+        bounds(cx, "notes-list-sort-name").is_some(),
+        "and it offers the name order back"
+    );
+
+    // back to the name order
+    click(cx, "notes-list-sort-name");
+    draw(cx);
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec![
+            "aaa-folder/",
+            "zzz-folder/",
+            "aaa-old.md",
+            "mmm-mid.md",
+            "zzz-new.md"
+        ],
+        "the control switches back"
+    );
+    assert_eq!(warp_notes::ui_prefs::UiPrefs::load().sort, "name");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+/// Two folders whose notes declare tags in the two ways a note can: inline
+/// `#tag` spans and a frontmatter `tags:` list. One folder ends up with no
+/// tagged note at all, which the filter must not keep on screen.
+#[gpui::test]
+fn the_tag_chips_filter_the_tree_and_its_folders(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tag-chips");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::remove_dir_all(&alpha).unwrap();
+    for folder in ["aaa-ideas", "mmm-plain", "zzz-mixed"] {
+        std::fs::create_dir_all(alpha.join(folder)).unwrap();
+    }
+    // aaa-ideas: an inline tag only
+    std::fs::write(
+        alpha.join("aaa-ideas/one.md"),
+        "# One\n\nsome thoughts #ideas #work\n",
+    )
+    .unwrap();
+    // mmm-plain: nothing tagged, so its folder must vanish under a chip —
+    // except for the one note that declares a tag of its own
+    std::fs::write(alpha.join("mmm-plain/two.md"), "# Two\n\nplain note\n").unwrap();
+    std::fs::write(alpha.join("mmm-plain/five.md"), "# Five\n\n#other\n").unwrap();
+    // zzz-mixed: a frontmatter tag, and an untagged sibling
+    std::fs::write(
+        alpha.join("zzz-mixed/three.md"),
+        "---\ntags: [ideas]\n---\n# Three\n",
+    )
+    .unwrap();
+    std::fs::write(alpha.join("zzz-mixed/four.md"), "# Four\n\nno tags\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // the chip row is drawn from the background scan, with the counts
+    assert!(
+        bounds(cx, "notes-tag-chip-all").is_some(),
+        "the chip row is under the scope row"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_counts_for_probe()),
+        vec![
+            ("ideas".to_string(), 2),
+            ("other".to_string(), 1),
+            ("work".to_string(), 1)
+        ],
+        "counts sort by count desc, then name"
+    );
+    assert!(
+        bounds(cx, "notes-tag-chip-ideas").is_some(),
+        "a chip per tag that exists"
+    );
+    assert!(
+        bounds(cx, "notes-tag-chip-work").is_some(),
+        "a chip per tag that exists"
+    );
+    assert!(
+        bounds(cx, "notes-tag-chip-nothing").is_none(),
+        "a tag nobody declares gets no chip"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "5 notes · 0 pinned",
+        "an unfiltered head counts the store"
+    );
+
+    // pick #ideas: only the two notes that declare it survive, and only the
+    // folders that hold one of them
+    click(cx, "notes-tag-chip-ideas");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_filter_for_probe()),
+        Some("ideas".to_string())
+    );
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec!["aaa-ideas/", "zzz-mixed/"],
+        "the plain folder and every untagged note are hidden"
+    );
+    assert!(
+        bounds(cx, "note-item-one.md").is_none(),
+        "a note inside a collapsed folder is not a row"
+    );
+    assert!(
+        bounds(cx, "note-item-three.md").is_none(),
+        "a note inside a collapsed folder is not a row, tag or not"
+    );
+    assert!(
+        bounds(cx, "note-item-mmm-plain").is_none(),
+        "a folder with no tagged descendant has no band"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "2 of 5 notes · #ideas",
+        "the head counts the filter, not the store"
+    );
+
+    // opening the surviving folder shows only the surviving note
+    click(cx, "note-item-aaa-ideas");
+    draw(cx);
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec!["aaa-ideas/", "one.md", "zzz-mixed/"],
+        "the expanded folder holds just its tagged note"
+    );
+
+    // a note that declares the tag only in its frontmatter still counts
+    click(cx, "notes-tag-chip-work");
+    draw(cx);
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec!["aaa-ideas/", "one.md"],
+        "switching chips re-prunes the tree"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "1 of 5 notes · #work"
+    );
+
+    // All tags clears the filter and the whole store comes back
+    click(cx, "notes-tag-chip-all");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_filter_for_probe()),
+        None
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "5 notes · 0 pinned"
+    );
+    assert!(
+        bounds(cx, "note-item-mmm-plain").is_some(),
+        "the untagged folder is back"
+    );
+
+    // the pinned scope follows the filter too, and stays in pin order: a pin
+    // is a deliberate choice, so "newest first" never reshuffles it
+    page.update(cx, |page, cx| {
+        page.set_tag_filter_for_probe(Some("ideas".into()), cx)
+    });
+    draw(cx);
+    // aaa-ideas stayed expanded above, so its surviving note is a row
+    assert!(
+        bounds(cx, "note-item-one.md").is_some(),
+        "the tagged note is a row again"
+    );
+    click_str(cx, "note-actions-one.md");
+    click(cx, "notes-menu-pin");
+    click(cx, "notes-list-scope-pinned");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_scope_for_probe()),
+        "pinned"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "2 of 5 notes · #ideas",
+        "the head counts the same view in both scopes"
+    );
+    assert!(
+        bounds(cx, "notes-pinned-list").is_some(),
+        "the pinned note draws while its tag is on"
+    );
+    page.update(cx, |page, cx| {
+        page.set_tag_filter_for_probe(Some("other".into()), cx)
+    });
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-pinned-empty").is_some(),
+        "a pin whose tag the new chip does not want has no row"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "1 of 5 notes · #other",
+        "the head follows the new chip"
+    );
+    page.update(cx, |page, cx| page.set_tag_filter_for_probe(None, cx));
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-pinned-empty").is_none(),
+        "clearing the chip brings the pin back"
+    );
+    click(cx, "notes-list-scope-all");
+    draw(cx);
+    page.update(cx, |page, cx| page.set_tag_filter_for_probe(None, cx));
+    draw(cx);
+
+    // a filter that matches nothing says so instead of drawing a blank pane
+    page.update(cx, |page, cx| {
+        page.set_tag_filter_for_probe(Some("ghost".into()), cx)
+    });
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-filter-empty-ghost").is_some(),
+        "the empty state is a line, not a blank pane"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe())
+            .starts_with("0 of 5 notes"),
+        "the head says what the filter found"
+    );
+    page.update(cx, |page, cx| page.set_tag_filter_for_probe(None, cx));
+    draw(cx);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+/// A tag filter is a view of the list, not a gate on the app: quick open
+/// still reads the whole store, and a note the chips hide opens like any
+/// other — the editor never asked the row list for permission.
+#[gpui::test]
+fn a_tag_filtered_out_note_still_opens_from_quick_open(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tag-palette");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("hidden.md"), "# Hidden\n\nno tags on this one\n").unwrap();
+    std::fs::write(alpha.join("tagged.md"), "# Tagged\n\n#ideas\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    click(cx, "notes-tag-chip-ideas");
+    draw(cx);
+    assert_eq!(
+        drawn_row_names(cx, &page),
+        vec!["tagged.md"],
+        "the untagged note is hidden by the chip"
+    );
+    assert!(
+        bounds(cx, "note-item-hidden.md").is_none(),
+        "its row is gone from the pane"
+    );
+
+    // Ctrl+P reads the store, not the drawn list
+    cx.simulate_keystrokes("ctrl-p");
+    draw(cx);
+    assert!(
+        bounds(cx, "palette-card").is_some(),
+        "Ctrl+P opens quick open under a filter"
+    );
+    set_palette(cx, &page, "hidden");
+    draw(cx);
+    click(cx, "palette-row-0");
+    draw(cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.open_note_path(),
+            Some(alpha.join("hidden.md")),
+            "the filtered-out note opens"
+        );
+    });
+    // and the editor holds its text, not an empty pane
+    cx.update(|_, cx| {
+        let value = page.read(cx).editor_value(cx);
+        assert!(
+            value.contains("no tags on this one"),
+            "the editor shows the note's text: {value:?}"
+        );
+    });
+    // the list is still filtered: opening a note is not a chip press
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_filter_for_probe()),
+        Some("ideas".to_string()),
+        "the filter survives the open"
+    );
+    assert_eq!(drawn_row_names(cx, &page), vec!["tagged.md"]);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+/// The chip row is its own line under the scope row, not a second control
+/// crammed beside it: the head's three bands must not overlap, and the chips
+/// must stay inside the list pane's width so a long tag cannot push the pane
+/// wider than the shell's split.
+#[gpui::test]
+fn the_tag_chip_row_does_not_overlap_the_scope_row(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tag-geometry");
+    let alpha = home.join("notes/projects/alpha");
+    // a long tag: the chip row has to wrap inside the pane, never widen it
+    std::fs::write(
+        alpha.join("note.md"),
+        "# Note\n\n#ideas #a-very-long-tag-name-for-the-row\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    let sidebar = bounds(cx, "notes-sidebar").expect("the list pane");
+    let scope = bounds(cx, "notes-list-scope-all").expect("the scope segmented control");
+    let sort = bounds(cx, "notes-list-sort").expect("the sort control");
+    let chips = bounds(cx, "notes-tag-chip-all").expect("the All tags chip");
+    let rows = bounds(cx, "notes-tree-rows").expect("the tree list");
+    draw(cx);
+
+    // the head's rows stack: each one ends before the next begins. The sort
+    // control lives in the tools row beside the collapse button, so it is
+    // the scope row that follows it.
+    let summary = bounds(cx, "notes-list-summary").expect("the summary line");
+    assert!(
+        summary.origin.y + summary.size.height <= scope.origin.y + px(1.),
+        "the summary row sits above the scope row: {summary:?} vs {scope:?}"
+    );
+    assert!(
+        sort.origin.y + sort.size.height <= scope.origin.y + px(1.),
+        "the sort control shares the tools row: {sort:?} vs {scope:?}"
+    );
+    assert!(
+        scope.origin.y + scope.size.height <= chips.origin.y + px(1.),
+        "the chip row is below the scope row, not over it: {scope:?} vs {chips:?}"
+    );
+    assert!(
+        chips.origin.y + chips.size.height <= rows.origin.y + px(1.),
+        "the chip row stays above the tree: {chips:?} vs {rows:?}"
+    );
+    // the chips never spill out of the pane
+    assert!(
+        chips.origin.x >= sidebar.origin.x - px(1.)
+            && chips.origin.x + chips.size.width <= sidebar.origin.x + sidebar.size.width + px(1.),
+        "the chip row stays inside the list pane: {chips:?} in {sidebar:?}"
+    );
+    // and the long tag wrapped instead of widening the pane
+    let long = bounds(cx, "notes-tag-chip-a-very-long-tag-name-for-the-row")
+        .expect("the long tag has a chip");
+    assert!(
+        long.origin.x + long.size.width <= sidebar.origin.x + sidebar.size.width + px(1.),
+        "a long tag chip is clipped to the pane's width: {long:?} in {sidebar:?}"
+    );
+    assert_eq!(
+        sidebar.size.width,
+        px(warpui_kit_core::shell::LIST_WIDTH),
+        "the chip row did not stretch the pane"
+    );
+    // the editor's head is a different pane: the chips are under the list's
+    // own scope row, never beside the note's title
+    if let Some(editor_head) = bounds(cx, "notes-toolbar") {
+        assert!(
+            chips.origin.y + chips.size.height <= editor_head.origin.y + px(1.)
+                || chips.origin.x + chips.size.width <= editor_head.origin.x,
+            "the chip row never overlaps the editor's head: {chips:?} vs {editor_head:?}"
+        );
+    }
+    let _ = page;
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+/// The tags come from the two places a note can declare them — inline `#tag`
+/// spans and the frontmatter `tags:` list — and never from a fence. The probe
+/// asserts the parser contract through the app's own function, and then the
+/// scan's budget, so a chip row can never imply it read the whole store.
+#[gpui::test]
+fn tags_come_from_inline_hashtags_and_frontmatter_not_code_fences(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // the pure half: a fence's body is a `CodeBlock` line, so the parser
+    // never emits a Tag span inside one
+    assert_eq!(
+        warp_notes::tags::tags_in("```\n#fenced\n```\n\nsee #real and #Real\n"),
+        vec!["real"],
+        "a fenced tag is not a tag, and the duplicates fold"
+    );
+    assert_eq!(
+        warp_notes::tags::tags_in("---\ntags: [alpha, beta]\n---\nbody #gamma\n"),
+        vec!["gamma", "alpha", "beta"],
+        "frontmatter values follow the inline spans"
+    );
+    assert!(
+        warp_notes::tags::tags_in("plain prose without a tag").is_empty(),
+        "a note can declare none"
+    );
+
+    // the scan half: the same caps as search, and the verdict is stated
+    let home = temp_home("warpnotes-probe-tag-scan-cap");
+    let alpha = home.join("notes/projects/alpha");
+    let scope = home.join("notes");
+    std::fs::write(alpha.join("tagged.md"), "# Tagged\n\n#ideas\n").unwrap();
+    let clean = warp_notes::tags::scan_scope(&scope);
+    assert!(
+        !clean.capped,
+        "three notes fit the 2000-note budget: {}",
+        clean.counts.len()
+    );
+    // an oversized note is skipped and the cap is flagged rather than read
+    let big = alpha.join("huge.md");
+    std::fs::write(
+        &big,
+        format!(
+            "#big\n{}",
+            "x".repeat(warp_notes::notes_store::SEARCH_CONTENT_CAP_BYTES as usize)
+        ),
+    )
+    .unwrap();
+    let capped = warp_notes::tags::scan_scope(&scope);
+    assert!(
+        capped.capped,
+        "a note over the content cap is not read silently"
+    );
+    assert!(
+        !capped.by_path.contains_key(&big),
+        "and it contributes no tags"
+    );
+    // the page installs the same verdict, so the chip row can say it
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(scope.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        page.read_with(cx, |page, _| page.tag_scan_capped_for_probe()),
+        "the page's scan carries the cap"
+    );
+    assert!(
+        bounds(cx, "notes-tag-chips-capped").is_some(),
+        "the chip row says it stopped at the cap"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

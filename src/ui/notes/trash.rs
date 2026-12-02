@@ -111,7 +111,7 @@ impl NotesPage {
                 self.prefs.recent.retain(|entry| !under(entry));
                 self.prefs.save();
                 self.remember_expanded();
-                self.refresh_tree(&scope);
+                self.refresh_tree(&scope, cx);
                 self.notice_with_action(
                     cx,
                     NoticeKind::Info,
@@ -183,7 +183,7 @@ impl NotesPage {
             self.tree_loaded_for = None;
         }
         if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope);
+            self.refresh_tree(&scope, cx);
         }
         self.expand_to(path);
         self.remember_expanded();
@@ -261,7 +261,7 @@ impl NotesPage {
         // the tree is the same, but a folder row that lost its last note may
         // not be; the card's count is re-read next frame either way
         if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope);
+            self.refresh_tree(&scope, cx);
         }
         cx.notify();
     }
@@ -288,7 +288,7 @@ impl NotesPage {
         if let Some(path) = first {
             self.reveal_restored(&path, window, cx);
         } else if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope);
+            self.refresh_tree(&scope, cx);
         }
         if restored == 0 {
             self.notice(

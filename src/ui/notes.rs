@@ -6,6 +6,7 @@
 //! survive navigation, and search is capped.
 
 use crate::notes_store as notes_core;
+use crate::tags::TagScan;
 use crate::theme;
 use crate::ui::settings::SettingsSection;
 use crate::ui_prefs::UiPrefs;
@@ -222,6 +223,25 @@ pub struct NotesPage {
     /// tree. A folder band prints this on every frame, and the recursive
     /// count over a 2000-note folder is the length of the store.
     folder_counts: Arc<HashMap<PathBuf, usize>>,
+    /// How many notes the store's tree holds, folders excluded. `note_paths`
+    /// is every path (the pinned membership test reads it), so the head's
+    /// "N notes" cannot be its length.
+    note_count: usize,
+    /// The tags the store's notes declare, read off the background executor
+    /// when the tree is replaced or the scope moves. Shared through an `Arc`
+    /// because the row filter asks it per drawn row.
+    tag_scan: Arc<TagScan>,
+    /// Bumped by every tag rebuild, so a scan that lands after the scope moved
+    /// (or after a newer one started) is dropped instead of filtering this
+    /// window by another store's tags.
+    tag_generation: u32,
+    /// The chip row's selection. Per window and never persisted: two windows
+    /// over one store are allowed to look at different tags.
+    tag_filter: Option<String>,
+    /// `tree` with `tag_filter` applied, cached: the row filter is asked per
+    /// drawn row and the whole tree is pruned per frame otherwise. Rebuilt by
+    /// every install, every chip press and every scan that lands.
+    filtered_tree: Arc<Vec<Arc<notes_core::NotesTreeItem>>>,
     tree_loaded_for: Option<PathBuf>,
     /// Bumped by every activation/titlebar refresh, so only the last walk's
     /// answer is installed and a scope change meanwhile drops the older one.
@@ -655,6 +675,11 @@ impl NotesPage {
             tree: Arc::new(Vec::new()),
             note_paths: Arc::new(Vec::new()),
             folder_counts: Arc::new(HashMap::new()),
+            note_count: 0,
+            tag_scan: Arc::new(TagScan::default()),
+            tag_generation: 0,
+            tag_filter: None,
+            filtered_tree: Arc::new(Vec::new()),
             tree_loaded_for: None,
             refresh_generation: 0,
             note_names_stale: true,
@@ -887,7 +912,7 @@ impl Render for NotesPage {
         // an edit since the last frame recomputes them here, so Enter always
         // walks matches of the text on screen
         self.keep_find_current(cx);
-        self.reload_tree();
+        self.reload_tree(cx);
         if std::mem::take(&mut self.note_names_stale) {
             let mut names = Vec::new();
             collect_note_names(&self.tree, &mut names);

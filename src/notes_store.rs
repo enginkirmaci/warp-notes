@@ -10,12 +10,41 @@ use crate::paths::default_store_root;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SEARCH_FILE_CAP: usize = 2000;
+/// The order the tree draws in. `Name` is the walk's own order (folders first,
+/// then notes, each by name); `Modified` puts the newest note on top. Both are
+/// total — the name is the tie-break — so re-sorting a tree already in hand
+/// gives the same answer a fresh walk would, which is what lets a sort change
+/// skip the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoteSort {
+    #[default]
+    Name,
+    Modified,
+}
+
+impl NoteSort {
+    /// The prefs' spelling; anything else is the name order.
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "modified" => Self::Modified,
+            _ => Self::Name,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Modified => "modified",
+        }
+    }
+}
+
+pub const SEARCH_FILE_CAP: usize = 2000;
 
 /// The kit's content cap: a note over this is never read for a match. Mirrored
 /// here so the app can say when the cap hid a note — the kit owns the search,
 /// but its budget is silent, and a silent cap reads as "no more matches".
-const SEARCH_CONTENT_CAP_BYTES: u64 = 2 * 1024 * 1024;
+pub const SEARCH_CONTENT_CAP_BYTES: u64 = 2 * 1024 * 1024;
 
 // the shared read/search layer, kept reachable under this module's names
 pub use warpui_kit_platform::notes::{
@@ -68,6 +97,68 @@ pub fn load_tree(repo_notes_root: &Path) -> Vec<Arc<NotesTreeItem>> {
         return Vec::new();
     }
     load_directory(repo_notes_root)
+}
+
+/// The tree in the order the list draws it: folders always before notes,
+/// folders by name, and notes by name or newest-first.
+///
+/// Children are `Arc` clones, so this is one pass of pointer bumps per level,
+/// not a copy of every name and path. The comparators are total and stable —
+/// a case-insensitive name is the tie-break on both orders — so sorting a tree
+/// that is already sorted agrees with sorting the walk's raw answer, and a
+/// sort change never has to re-read the disk. A note with no readable stamp
+/// sorts last among notes: it cannot claim to be the newest.
+pub fn sort_tree(items: &[Arc<NotesTreeItem>], sort: NoteSort) -> Vec<Arc<NotesTreeItem>> {
+    let mut sorted: Vec<Arc<NotesTreeItem>> = items
+        .iter()
+        .map(|item| {
+            if !item.is_folder || item.children.is_empty() {
+                return item.clone();
+            }
+            Arc::new(NotesTreeItem {
+                name: item.name.clone(),
+                full_path: item.full_path.clone(),
+                is_folder: true,
+                modified: item.modified,
+                children: sort_tree(&item.children, sort),
+            })
+        })
+        .collect();
+    sorted.sort_by(|left, right| match (left.is_folder, right.is_folder) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        // folders never reorder by their own stamp: a folder's mtime is its
+        // last entry change, which is not a note's "newest" and would jump a
+        // band around when a note inside it is edited
+        (true, true) => name_order(left, right),
+        (false, false) => match sort {
+            NoteSort::Name => name_order(left, right),
+            NoteSort::Modified => modified_order(left, right),
+        },
+    });
+    sorted
+}
+
+/// Case-insensitive by name, with the exact name as the tie-break so two
+/// spellings of one name cannot swap places between walks.
+fn name_order(left: &NotesTreeItem, right: &NotesTreeItem) -> std::cmp::Ordering {
+    left.name
+        .to_lowercase()
+        .cmp(&right.name.to_lowercase())
+        .then_with(|| left.name.cmp(&right.name))
+}
+
+/// Newest first; a note with no stamp after every note that has one, and the
+/// name order whenever the two agree.
+fn modified_order(left: &NotesTreeItem, right: &NotesTreeItem) -> std::cmp::Ordering {
+    match (left.modified, right.modified) {
+        (Some(left_modified), Some(right_modified)) => right_modified
+            .cmp(&left_modified)
+            .then_with(|| name_order(left, right)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => name_order(left, right),
+    }
 }
 
 fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
@@ -510,6 +601,111 @@ mod tests {
         );
         // no baseline (metadata unreadable) leaves the old write-through
         assert_eq!(save_decision(true, Some(before), None), SaveDecision::Write);
+    }
+
+    /// The sort is a total order over a tree already in hand: folders lead in
+    /// both orders, notes flip between name and newest-first, and a note with
+    /// no stamp can never outrank one that has it.
+    #[test]
+    fn sort_tree_orders_folders_then_notes_by_the_chosen_key() {
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        let stamp = |secs: u64| epoch + std::time::Duration::from_secs(secs);
+        let note = |name: &str, secs: Option<u64>| {
+            Arc::new(NotesTreeItem {
+                name: name.into(),
+                full_path: PathBuf::from(format!("/tree/{name}")),
+                is_folder: false,
+                modified: secs.map(stamp),
+                children: Vec::new(),
+            })
+        };
+        let folder = |name: &str, children: Vec<Arc<NotesTreeItem>>| {
+            Arc::new(NotesTreeItem {
+                name: name.into(),
+                full_path: PathBuf::from(format!("/tree/{name}")),
+                is_folder: true,
+                modified: Some(stamp(9_999)),
+                children,
+            })
+        };
+        let tree = vec![
+            note("b.md", Some(100)),
+            folder(
+                "Zeta",
+                vec![note("old.md", Some(10)), note("new.md", Some(500))],
+            ),
+            note("A.md", Some(300)),
+            folder("alpha", Vec::new()),
+            note("undated.md", None),
+            // a case twin: the exact name is the tie-break, so the order is
+            // total and two walks cannot disagree
+            note("B.md", Some(100)),
+        ];
+
+        let names = |items: &[Arc<NotesTreeItem>]| -> Vec<String> {
+            items.iter().map(|item| item.name.clone()).collect()
+        };
+
+        let by_name = sort_tree(&tree, NoteSort::Name);
+        assert_eq!(
+            names(&by_name),
+            vec!["alpha", "Zeta", "A.md", "B.md", "b.md", "undated.md"],
+            "folders lead, each group by name; the exact name breaks the case tie"
+        );
+        assert_eq!(
+            names(&by_name[1].children),
+            vec!["new.md", "old.md"],
+            "children are sorted too"
+        );
+
+        let by_modified = sort_tree(&tree, NoteSort::Modified);
+        assert_eq!(
+            names(&by_modified),
+            vec!["alpha", "Zeta", "A.md", "B.md", "b.md", "undated.md"],
+            "folders keep the name order, notes go newest first"
+        );
+        assert_eq!(
+            names(&by_modified[1].children),
+            vec!["new.md", "old.md"],
+            "a folder's children follow the same key"
+        );
+
+        // re-sorting the sorted answer is the same answer: a sort change
+        // needs no second walk
+        assert_eq!(
+            names(&sort_tree(&by_modified, NoteSort::Modified)),
+            names(&by_modified)
+        );
+        assert_eq!(names(&sort_tree(&by_name, NoteSort::Name)), names(&by_name));
+        // and the other way round is the other order, not a subset of it
+        assert_eq!(
+            names(&sort_tree(&by_name, NoteSort::Modified)),
+            names(&by_modified)
+        );
+    }
+
+    /// A note with no stamp is last among notes: it cannot claim to be newest.
+    #[test]
+    fn undated_notes_sort_after_dated_ones_in_either_input_order() {
+        let note = |name: &str, secs: Option<u64>| {
+            Arc::new(NotesTreeItem {
+                name: name.into(),
+                full_path: PathBuf::from(format!("/tree/{name}")),
+                is_folder: false,
+                modified: secs.map(|secs| {
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+                }),
+                children: Vec::new(),
+            })
+        };
+        for tree in [
+            vec![note("none.md", None), note("some.md", Some(1))],
+            vec![note("some.md", Some(1)), note("none.md", None)],
+        ] {
+            let sorted = sort_tree(&tree, NoteSort::Modified);
+            assert_eq!(sorted[0].name, "some.md");
+            assert_eq!(sorted[1].name, "none.md");
+        }
     }
 
     #[test]

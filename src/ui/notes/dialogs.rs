@@ -284,7 +284,7 @@ impl NotesPage {
                         self.expanded.insert(parent);
                         self.remember_expanded();
                     }
-                    self.refresh_tree(&scope);
+                    self.refresh_tree(&scope, cx);
                 } else {
                     self.after_path_change(&prompt.target, &new_path, window, cx);
                 }
@@ -292,7 +292,7 @@ impl NotesPage {
                 // note's buffer must be written through its *new* path, or a
                 // rename of the open note would resurrect the old file
                 let links = if prompt.kind == PromptKind::Rename {
-                    self.refresh_tree(&scope);
+                    self.refresh_tree(&scope, cx);
                     self.rewrite_links_in_scope(&scope, &prompt.target, &new_path, window, cx)
                 } else {
                     LinkRewrite::default()

@@ -10,6 +10,7 @@ pub mod notes_store;
 pub mod notify;
 pub mod paths;
 pub mod recovery;
+pub mod tags;
 pub mod templates;
 pub mod theme;
 pub mod trash;

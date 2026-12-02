@@ -77,6 +77,9 @@ pub struct UiPrefs {
     pub section: String,
     /// The Settings screen's own section: "general" or "appearance".
     pub settings_section: String,
+    /// The tree's order: "name" (the walk's order) or "modified" (newest
+    /// note first). Folders always lead, whatever the value.
+    pub sort: String,
     /// The note that was open, relative to the notes store root.
     pub open_note: Option<String>,
     /// The tree's expanded folders, relative to the notes store root.
@@ -106,6 +109,7 @@ impl Default for UiPrefs {
             list_visible: true,
             section: "notes".into(),
             settings_section: "general".into(),
+            sort: "name".into(),
             open_note: None,
             expanded: Vec::new(),
             recent: Vec::new(),
@@ -201,6 +205,11 @@ impl UiPrefs {
         if self.settings_section != "general" && self.settings_section != "appearance" {
             self.settings_section = "general".into();
         }
+        // the sort is read on every adopt and on every sort press: a
+        // hand-edited value the tree cannot express must not reach either
+        if self.sort != "name" && self.sort != "modified" {
+            self.sort = "name".into();
+        }
         self.recent = normalize_relative_list(self.recent, 20);
         self.pinned = normalize_relative_list(self.pinned, 200);
         self.store_path = self
@@ -269,6 +278,7 @@ mod tests {
             list_visible: false,
             section: "settings".into(),
             settings_section: "appearance".into(),
+            sort: "modified".into(),
             open_note: Some("alpha/note.md".into()),
             expanded: vec!["alpha".into(), "alpha/sub".into()],
             recent: vec!["alpha/note.md".into(), "beta/note.md".into()],
@@ -290,6 +300,7 @@ mod tests {
         assert!(!parsed.list_visible);
         assert_eq!(parsed.section, "settings");
         assert_eq!(parsed.settings_section, "appearance");
+        assert_eq!(parsed.sort, "modified", "the tree's order round-trips");
         assert_eq!(parsed.open_note.as_deref(), Some("alpha/note.md"));
         assert_eq!(parsed.expanded, vec!["alpha", "alpha/sub"]);
         assert_eq!(parsed.recent, vec!["alpha/note.md", "beta/note.md"]);
@@ -312,6 +323,7 @@ mod tests {
         assert_eq!(legacy.list_width, 400.);
         assert!(legacy.list_visible, "missing keys take the defaults");
         assert_eq!(legacy.section, "notes");
+        assert_eq!(legacy.sort, "name", "a file without the key is name order");
         assert_eq!(legacy.open_note, None);
         assert!(
             legacy.desktop_notices,

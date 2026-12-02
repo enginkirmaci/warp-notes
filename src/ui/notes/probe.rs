@@ -11,6 +11,7 @@ use warpui_kit_markdown::LiveEditorState;
 
 use super::NotesPage;
 use super::tree::ListScope;
+use super::util::collect_note_paths;
 
 pub(super) fn find_tree_item(
     items: &[Arc<notes_core::NotesTreeItem>],
@@ -192,6 +193,58 @@ impl NotesPage {
         self.summary_text()
     }
 
+    /// The tree's order — for the sort probe.
+    #[doc(hidden)]
+    pub fn note_sort_for_probe(&self) -> &'static str {
+        self.note_sort().key()
+    }
+
+    /// The chip row's selection — for the tag probes.
+    #[doc(hidden)]
+    pub fn tag_filter_for_probe(&self) -> Option<String> {
+        self.tag_filter.clone()
+    }
+
+    /// The tags the installed scan found — for the tag probes, which cannot
+    /// wait out the background walk on a real timer.
+    #[doc(hidden)]
+    pub fn tag_counts_for_probe(&self) -> Vec<(String, usize)> {
+        self.tag_scan.counts.clone()
+    }
+
+    /// Whether the installed scan was cut short — for the cap probe.
+    #[doc(hidden)]
+    pub fn tag_scan_capped_for_probe(&self) -> bool {
+        self.tag_scan.capped
+    }
+
+    /// The note rows the drawn tree holds, in draw order — for the sort and
+    /// filter probes, which read names rather than pixels.
+    #[doc(hidden)]
+    pub fn drawn_note_rows_for_probe(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        collect_note_paths(&self.drawn_tree(), &mut paths);
+        paths
+    }
+
+    /// The rows the drawn tree holds, folders included, in draw order.
+    #[doc(hidden)]
+    pub fn drawn_rows_for_probe(&self) -> Vec<(PathBuf, bool)> {
+        let mut rows = Vec::new();
+        let tree = self.drawn_tree();
+        self.visible_tree_rows(&tree, 0, &mut rows);
+        rows.into_iter()
+            .map(|(item, _)| (item.full_path.clone(), item.is_folder))
+            .collect()
+    }
+
+    /// Picks a chip the way its click does — for probes with no pointer
+    /// reach into the row (and for the persists-to-prefs assertion).
+    #[doc(hidden)]
+    pub fn set_tag_filter_for_probe(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        self.set_tag_filter(tag, cx);
+    }
+
     /// Which list scope is showing: "all" or "pinned".
     #[doc(hidden)]
     pub fn list_scope_for_probe(&self) -> &'static str {
@@ -264,7 +317,18 @@ impl NotesPage {
             }
             None
         }
-        find(&self.tree, folder).and_then(|item| self.folder_counts.get(&item.full_path).copied())
+        // the count follows the filter: a band in a filtered list prints the
+        // number of notes that actually draw under it
+        let tree = self.drawn_tree();
+        find(&tree, folder).and_then(|item| {
+            if self.tag_filter.is_some() {
+                let mut paths = Vec::new();
+                collect_note_paths(&item.children, &mut paths);
+                Some(paths.len())
+            } else {
+                self.folder_counts.get(&item.full_path).copied()
+            }
+        })
     }
 
     /// The search popup's selected row — for headless arrow-key probes.

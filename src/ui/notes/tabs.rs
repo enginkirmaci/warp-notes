@@ -557,7 +557,7 @@ impl NotesPage {
         };
         match notes_core::create_note(&root, &folder, &clean) {
             Ok(path) => {
-                self.refresh_tree(&root);
+                self.refresh_tree(&root, cx);
                 self.open_note(path, window, cx);
             }
             Err(err) => self.notice(cx, NoticeKind::Error, &format!("note create failed: {err}")),
@@ -622,7 +622,7 @@ impl NotesPage {
         self.age_cache = None;
         self.note_names_stale = true;
         if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope);
+            self.refresh_tree(&scope, cx);
         }
         cx.notify();
     }
@@ -649,7 +649,7 @@ impl NotesPage {
                     self.expanded.insert(parent.to_path_buf());
                     self.remember_expanded();
                 }
-                self.refresh_tree(&scope);
+                self.refresh_tree(&scope, cx);
                 self.open_note(new_path, window, cx);
                 self.notice(cx, NoticeKind::Info, "note duplicated");
             }

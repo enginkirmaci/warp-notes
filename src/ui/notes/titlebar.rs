@@ -102,6 +102,10 @@ pub(super) const SHOW_TOOLTIPS: bool = true;
 /// already carries the hit count.
 pub(super) const CAPPED_SEARCH_WORD: &str = "some notes not read";
 
+/// The chip row's cap note: one short line, because a capped tag list that
+/// said nothing would read as the whole store's tags.
+pub(super) const CAPPED_TAGS_LINE: &str = "Tags capped: some notes were not read.";
+
 pub(super) fn highlighted_excerpt(window: &mut Window, text: &str, term: &str) -> gpui::AnyElement {
     let mut style = window.text_style();
     style.font_size = gpui::AbsoluteLength::Pixels(px(theme::font_meta()));

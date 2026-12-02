@@ -17,7 +17,8 @@ use warpui_kit_core::{list_nav, motion, pane_nav, shell};
 use super::dialogs::{PromptKind, note_word};
 use super::probe::find_tree_item;
 use super::templates::CreateMenu;
-use super::util::{age_label, store_relative};
+use super::titlebar::CAPPED_TAGS_LINE;
+use super::util::{age_label, collect_note_paths, store_relative};
 use super::{NotesPage, NoticeKind};
 
 /// What the list pane shows: the whole tree, or just the pinned notes. Per
@@ -32,6 +33,16 @@ pub(super) enum ListScope {
 /// embedded surfaces by a setting; this app has none).
 /// One tree row: fixed, so `uniform_list` can size the whole list.
 pub const TREE_ROW_HEIGHT: f32 = 44.;
+
+/// The list head's counts: what the drawn tree holds, the store's total behind
+/// it, and the pins in scope — three numbers, because a filtered list must not
+/// read as the whole store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ListCounts {
+    pub(super) shown: usize,
+    pub(super) total: usize,
+    pub(super) pinned: usize,
+}
 
 impl NotesPage {
     pub(super) fn is_pinned(&self, path: &Path) -> bool {
@@ -90,7 +101,7 @@ impl NotesPage {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let can_create = self.notes_scope.is_some() || !self.tree.is_empty();
-        let (notes_count, pinned_count) = self.list_counts();
+        let counts = self.list_counts();
         // the left pane of the Tab order, only while the list is drawn: the
         // scope that is on screen is the one on the row
         self.pane_nav.register(self.list_focus());
@@ -103,7 +114,7 @@ impl NotesPage {
                 this.handle_tree_key(event, window, cx);
             }))
             // the head: the live counts, the list's tools, then the scope
-            .child(self.render_list_head(notes_count, pinned_count, can_create, cx))
+            .child(self.render_list_head(counts, can_create, cx))
             // inline "new note" form, stacked for the narrow column. Both
             // fields hand Enter up (a single-line input only propagates it),
             // so one handler here makes Enter submit from either of them and
@@ -224,8 +235,7 @@ impl NotesPage {
     /// Warp Station's list-head shape.
     pub(super) fn render_list_head(
         &mut self,
-        notes: usize,
-        pinned: usize,
+        counts: ListCounts,
         can_create: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -233,12 +243,12 @@ impl NotesPage {
         let choices = vec![
             warpui_kit_core::settings::Choice::new(
                 "all",
-                format!("All {notes}"),
+                format!("All {}", counts.shown),
                 self.list_scope == ListScope::All,
             ),
             warpui_kit_core::settings::Choice::new(
                 "pinned",
-                format!("Pinned {pinned}"),
+                format!("Pinned {}", counts.pinned),
                 self.list_scope == ListScope::Pinned,
             ),
         ];
@@ -276,9 +286,22 @@ impl NotesPage {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
-                                    .child(format!("{notes} {}", note_word(notes))),
+                                    .child(match self.tag_filter.as_deref() {
+                                        Some(_) => format!(
+                                            "{} of {} {}",
+                                            counts.shown,
+                                            counts.total,
+                                            note_word(counts.total)
+                                        ),
+                                        None => {
+                                            format!("{} {}", counts.shown, note_word(counts.shown))
+                                        }
+                                    }),
                             )
-                            .child(format!(" · {pinned} pinned")),
+                            .child(match self.tag_filter.as_deref() {
+                                Some(tag) => format!(" · #{tag}"),
+                                None => format!(" · {} pinned", counts.pinned),
+                            }),
                     )
                     .when(can_create, |row| {
                         row.child(
@@ -340,6 +363,38 @@ impl NotesPage {
                                 )),
                         )
                     })
+                    // the tree's order: two choices, a click each. It is a
+                    // menu-less toggle on purpose — no chord, so nothing can
+                    // collide with the editor's kit bindings
+                    .child(
+                        div()
+                            .id("notes-list-sort")
+                            .debug_selector(|| "notes-list-sort".into())
+                            .role(gpui::Role::Group)
+                            .aria_label("Sort the tree")
+                            .child(warpui_kit_core::settings::segmented(
+                                "notes-list-sort",
+                                vec![
+                                    warpui_kit_core::settings::Choice::new(
+                                        "name",
+                                        "A–Z",
+                                        self.note_sort() == notes_core::NoteSort::Name,
+                                    ),
+                                    warpui_kit_core::settings::Choice::new(
+                                        "modified",
+                                        "Newest",
+                                        self.note_sort() == notes_core::NoteSort::Modified,
+                                    ),
+                                ],
+                                {
+                                    let page = page.clone();
+                                    move |key, _, cx| {
+                                        let sort = notes_core::NoteSort::from_key(key.as_ref());
+                                        page.update(cx, |this, cx| this.set_note_sort(sort, cx));
+                                    }
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .id("notes-collapse-all")
@@ -386,7 +441,102 @@ impl NotesPage {
                         },
                     )),
             )
+            .child(self.render_tag_chips(cx))
             .into_any_element()
+    }
+
+    /// The chip row under the scope row: "All tags" and one chip per tag the
+    /// scan found, each with its count.
+    ///
+    /// Only tags that exist get a chip — an empty row would be furniture. A
+    /// capped scan says so in one line under the row, because a chip list that
+    /// left notes unread must not read as the whole store.
+    pub(super) fn render_tag_chips(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let scan = self.tag_scan.clone();
+        if scan.counts.is_empty() && self.tag_filter.is_none() {
+            return div().into_any_element();
+        }
+        let selected = self.tag_filter.clone();
+        let mut row = div()
+            .id("notes-tag-chips")
+            .debug_selector(|| "notes-tag-chips".into())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .id("notes-tag-chip-all")
+                    .debug_selector(|| "notes-tag-chip-all".into())
+                    // a toggle, so a screen reader reads the selection as the
+                    // one-of-these choice it is
+                    .a11y_toggle("All tags", selected.is_none())
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px_1p5()
+                    .py_0p5()
+                    .when(selected.is_none(), |chip| {
+                        chip.bg(theme::accent_soft()).text_color(theme::text())
+                    })
+                    .when(selected.is_some(), |chip| {
+                        chip.bg(theme::raised()).text_color(theme::text_muted())
+                    })
+                    .hover(|chip| chip.bg(theme::accent_soft()))
+                    .text_size(px(theme::font_micro()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_tag_filter(None, cx);
+                    }))
+                    .child("All tags"),
+            );
+        for (tag, count) in &scan.counts {
+            let picked = selected.as_deref() == Some(tag.as_str());
+            let selector = format!("notes-tag-chip-{tag}");
+            let click_tag = Some(tag.clone());
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("notes-tag-chip-{tag}")))
+                    .debug_selector(move || selector.clone())
+                    .a11y_toggle(format!("#{tag} ({count})"), picked)
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .px_1p5()
+                    .py_0p5()
+                    .when(picked, |chip| {
+                        chip.bg(theme::accent_soft()).text_color(theme::text())
+                    })
+                    .when(!picked, |chip| {
+                        chip.bg(theme::raised()).text_color(theme::text_muted())
+                    })
+                    .hover(|chip| chip.bg(theme::accent_soft()))
+                    .text_size(px(theme::font_micro()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // picking the chip that is already on clears the filter
+                        let next = if this.tag_filter == click_tag {
+                            None
+                        } else {
+                            click_tag.clone()
+                        };
+                        this.set_tag_filter(next, cx);
+                    }))
+                    .child(format!("#{tag} {count}")),
+            );
+        }
+        let mut column = div().flex().flex_col().gap_1().w_full().min_w_0();
+        column = column.child(row);
+        if scan.capped {
+            column = column.child(
+                div()
+                    .id("notes-tag-chips-capped")
+                    .debug_selector(|| "notes-tag-chips-capped".into())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(CAPPED_TAGS_LINE),
+            );
+        }
+        column.into_any_element()
     }
 
     /// The pinned scope: the same rows as the tree, flat, newest pin first.
@@ -413,6 +563,10 @@ impl NotesPage {
                 this.handle_pinned_key(event, window, cx);
             }));
         if rows.is_empty() {
+            let message = match self.tag_filter.as_deref() {
+                Some(tag) => format!("No pinned note carries #{tag}"),
+                None => "No pinned notes yet".to_string(),
+            };
             return pane
                 .child(
                     div()
@@ -426,7 +580,7 @@ impl NotesPage {
                         .justify_center()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_muted())
-                        .child("No pinned notes yet"),
+                        .child(message),
                 )
                 .into_any_element();
         }
@@ -457,15 +611,55 @@ impl NotesPage {
         pane.child(list).into_any_element()
     }
 
-    /// What the head prints: "7 notes · 2 pinned".
+    /// What the head prints: "7 notes · 2 pinned", or under a chip
+    /// "3 of 240 notes · #ideas" — the filtered count first, so a narrowed
+    /// list never reads as the whole store.
     pub(super) fn summary_text(&self) -> String {
-        let (notes, pinned) = self.list_counts();
-        format!("{notes} {} · {pinned} pinned", note_word(notes))
+        let counts = self.list_counts();
+        match self.tag_filter.as_deref() {
+            Some(tag) => format!(
+                "{} of {} {} · #{tag}",
+                counts.shown,
+                counts.total,
+                note_word(counts.total)
+            ),
+            None => format!(
+                "{} {} · {} pinned",
+                counts.shown,
+                note_word(counts.shown),
+                counts.pinned
+            ),
+        }
     }
 
-    /// The list's live counts: every note in the tree, and the pins in scope.
-    pub(super) fn list_counts(&self) -> (usize, usize) {
-        (self.note_paths.len(), self.pinned_rows().len())
+    /// The list's live counts: the notes the list draws (the filtered view
+    /// while a chip is on), the store's total behind it, and the pins in
+    /// scope.
+    pub(super) fn list_counts(&self) -> ListCounts {
+        let (shown, pinned) = self.filtered_counts();
+        ListCounts {
+            shown,
+            total: self.note_count,
+            pinned,
+        }
+    }
+
+    /// How many notes the drawn tree holds, and how many are pins inside it.
+    /// Both counts are read off the same filtered view, so the head and the
+    /// rows cannot disagree.
+    pub(super) fn filtered_counts(&self) -> (usize, usize) {
+        if self.tag_filter.is_none() {
+            return (self.note_count, self.pinned_rows().len());
+        }
+        let tree = self.drawn_tree();
+        let mut paths = Vec::new();
+        collect_note_paths(&tree, &mut paths);
+        let pins = self
+            .pinned_paths()
+            .into_iter()
+            .filter(|path| paths.contains(path))
+            .count();
+        (paths.len(), pins)
     }
 
     /// The pinned notes in the current tree scope, in pin order.
@@ -481,14 +675,22 @@ impl NotesPage {
     }
 
     /// The pinned scope's rows: the pins that actually draw, in pin order.
-    /// A pin whose note left the tree has no row, so it must not be a cursor
-    /// stop either — the index the cursor keeps is an index into this. The
-    /// membership test reads the note paths cached with the tree, not a walk
-    /// of it: the list head calls this on every frame.
+    /// A pin whose note left the tree — or that the tag filter hides — has no
+    /// row, so it must not be a cursor stop either: the index the cursor keeps
+    /// is an index into this. The membership test reads the note paths cached
+    /// with the tree, not a walk of it: the list head calls this on every
+    /// frame.
+    ///
+    /// The pinned list is a flat list in pin order and is never re-sorted by
+    /// the tree's own order: a pin is a deliberate choice, and "newest first"
+    /// would shuffle a hand-made list under the user.
     pub(super) fn pinned_rows(&self) -> Vec<PathBuf> {
+        let shown = self.drawn_tree();
+        let mut paths = Vec::new();
+        collect_note_paths(&shown, &mut paths);
         self.pinned_paths()
             .into_iter()
-            .filter(|path| self.note_paths.contains(path))
+            .filter(|path| paths.contains(path))
             .collect()
     }
 
@@ -632,14 +834,19 @@ impl NotesPage {
 
     pub(super) fn visible_row_paths(&self) -> Vec<(PathBuf, bool)> {
         let mut rows = Vec::new();
-        self.visible_tree_rows(&self.tree, 0, &mut rows);
+        let tree = self.drawn_tree();
+        self.visible_tree_rows(&tree, 0, &mut rows);
         rows.into_iter()
             .map(|(item, _)| (item.full_path.clone(), item.is_folder))
             .collect()
     }
 
+    /// The row behind a cursor or an open note. It reads the drawn tree, so a
+    /// row the filter hid has no item and cannot be activated — the editor and
+    /// quick open reach notes through their own paths, which is why opening a
+    /// hidden note still works.
     pub(super) fn tree_item_for(&self, path: &Path) -> Option<Arc<notes_core::NotesTreeItem>> {
-        find_tree_item(&self.tree, path)
+        find_tree_item(&self.drawn_tree(), path)
     }
 
     pub(super) fn move_tree_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1152,8 +1359,34 @@ impl NotesPage {
     /// shows, so a large store costs the same as a small one.
     pub(super) fn render_tree_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut rows = Vec::new();
-        let tree = self.tree.clone();
+        let tree = self.drawn_tree();
         self.visible_tree_rows(&tree, 0, &mut rows);
+        // an empty store is a state of its own, and so is a filter that
+        // matches nothing: a blank pane would read as a walk still running
+        if rows.is_empty() {
+            let message = match self.tag_filter.as_deref() {
+                Some(tag) => format!("No note carries #{tag}"),
+                None => "No notes here yet".to_string(),
+            };
+            let selector = match self.tag_filter.as_deref() {
+                Some(tag) => format!("notes-filter-empty-{tag}"),
+                None => "notes-filter-empty".to_string(),
+            };
+            return div()
+                .id("notes-filter-empty")
+                .debug_selector(move || selector)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_4()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(message)
+                .into_any_element();
+        }
         // the editor's own handle: comparing a row's unsaved dot needs the
         // text, and a clone here is a refcount bump, not a copy
         let editor_text = self.editor.read(cx).value();

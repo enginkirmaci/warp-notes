@@ -2,11 +2,13 @@
 //! its conflict handling.
 
 use crate::notes_store as notes_core;
+use crate::tags::{TagScan, scan_scope as scan_tags};
 use gpui::{Context, Window};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::probe::find_tree_item;
 use super::util::{collect_folder_counts, collect_tree_paths, same_tree};
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
@@ -48,44 +50,219 @@ impl NotesPage {
         self.prefs.save();
     }
 
-    pub(super) fn reload_tree(&mut self) {
+    pub(super) fn reload_tree(&mut self, cx: &mut Context<Self>) {
         if let Some(root) = self.notes_root() {
             // keyed by PathBuf: to_str() collapses non-UTF-8 roots to "" and
             // would re-walk the tree every frame
             if self.tree_loaded_for.as_ref() != Some(&root) {
                 let tree = notes_core::load_tree(&root);
-                self.adopt_tree(root, tree);
+                self.adopt_tree(root, tree, cx);
             }
         } else {
-            self.adopt_tree_empty();
+            self.adopt_tree_empty(cx);
         }
     }
 
     /// Installs a freshly walked tree: the rows, the flat note paths the head
     /// counts without re-walking, and the wikilink names the editor needs.
-    pub(super) fn adopt_tree(&mut self, root: PathBuf, tree: Vec<Arc<notes_core::NotesTreeItem>>) {
+    ///
+    /// The walk comes back in the store's own order (folders first, then
+    /// names); the window's chosen order is applied here once, so every path
+    /// that installs a tree — a create, a delete, the poll, a scope change —
+    /// draws in the same order without re-reading the disk.
+    pub(super) fn adopt_tree(
+        &mut self,
+        root: PathBuf,
+        tree: Vec<Arc<notes_core::NotesTreeItem>>,
+        cx: &mut Context<Self>,
+    ) {
+        let sorted = notes_core::sort_tree(&tree, self.note_sort());
+        self.adopt_tree_sorted(root, sorted, cx);
+    }
+
+    /// [`Self::adopt_tree`] for a tree that is already sorted — the sort
+    /// control's own path, which re-sorts the tree in hand rather than walking
+    /// the store again.
+    pub(super) fn adopt_tree_sorted(
+        &mut self,
+        root: PathBuf,
+        tree: Vec<Arc<notes_core::NotesTreeItem>>,
+        cx: &mut Context<Self>,
+    ) {
         let mut paths = Vec::new();
         collect_tree_paths(&tree, &mut paths);
         let mut folder_counts = HashMap::new();
-        collect_folder_counts(&tree, &mut folder_counts);
+        let note_count = collect_folder_counts(&tree, &mut folder_counts);
         self.tree = Arc::new(tree);
         self.note_paths = Arc::new(paths);
         self.folder_counts = Arc::new(folder_counts);
+        self.note_count = note_count;
         self.tree_loaded_for = Some(root);
         self.note_names_stale = true;
+        self.rebuild_filtered_tree();
+        // the tree moved, so the tags may have too: the scan rides the walk's
+        // own occasion instead of a timer, and the poll installs a tree only
+        // when `same_tree` says it changed
+        self.refresh_tags(cx);
     }
 
-    pub(super) fn adopt_tree_empty(&mut self) {
+    /// The window's chosen order, from the prefs' string. The prefs sanitize
+    /// it on load, so an unknown spelling cannot reach this.
+    pub(super) fn note_sort(&self) -> notes_core::NoteSort {
+        notes_core::NoteSort::from_key(&self.prefs.sort)
+    }
+
+    /// The tree the list draws: `self.tree` with the chip row's tag filter
+    /// applied, `Arc` clones all the way down.
+    ///
+    /// The filter is a view, not a rewrite: `self.tree` stays the store's own
+    /// tree, so the cursor, the pins, quick open and the editor keep reading
+    /// what is actually on disk. A note survives only when it declares the
+    /// selected tag, and a folder only when one of its descendants does — a
+    /// folder band with nothing under it is not a row.
+    pub(super) fn rebuild_filtered_tree(&mut self) {
+        let Some(tag) = self.tag_filter.clone() else {
+            self.filtered_tree = self.tree.clone();
+            return;
+        };
+        let scan = &self.tag_scan;
+        fn prune(
+            scan: &TagScan,
+            items: &[Arc<notes_core::NotesTreeItem>],
+            tag: &str,
+        ) -> Vec<Arc<notes_core::NotesTreeItem>> {
+            let mut kept = Vec::new();
+            for item in items {
+                if item.is_folder {
+                    let children = prune(scan, &item.children, tag);
+                    if children.is_empty() {
+                        continue;
+                    }
+                    kept.push(Arc::new(notes_core::NotesTreeItem {
+                        name: item.name.clone(),
+                        full_path: item.full_path.clone(),
+                        is_folder: true,
+                        modified: item.modified,
+                        children,
+                    }));
+                } else if scan.declares(&item.full_path, tag) {
+                    kept.push(item.clone());
+                }
+            }
+            kept
+        }
+        self.filtered_tree = Arc::new(prune(scan, &self.tree, &tag));
+    }
+
+    /// The drawn tree, already filtered — a refcount bump per frame.
+    pub(super) fn drawn_tree(&self) -> Arc<Vec<Arc<notes_core::NotesTreeItem>>> {
+        self.filtered_tree.clone()
+    }
+
+    /// The chip row's selection: the same tag again clears it. A cursor on a
+    /// row the new filter hides is dropped — a filtered-out row is not a
+    /// cursor stop, the same rule a pin whose note is gone follows.
+    pub(super) fn set_tag_filter(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
+        if self.tag_filter == tag {
+            return;
+        }
+        self.tag_filter = tag;
+        self.rebuild_filtered_tree();
+        if let Some(cursor) = self.tree_cursor.clone()
+            && find_tree_item(&self.filtered_tree, &cursor).is_none()
+        {
+            self.tree_cursor = None;
+        }
+        cx.notify();
+    }
+
+    /// The sort control: the prefs write through, and the tree in hand is
+    /// re-sorted — both orders are total, so this is the same answer a fresh
+    /// walk would give, without paying for one.
+    pub(super) fn set_note_sort(&mut self, sort: notes_core::NoteSort, cx: &mut Context<Self>) {
+        if self.note_sort() == sort {
+            return;
+        }
+        self.prefs.sort = sort.key().to_string();
+        self.prefs.save();
+        let sorted = notes_core::sort_tree(&self.tree, sort);
+        // `adopt_tree` would re-walk the tags as well; a re-sort moved no
+        // file, so the scan in hand is still right
+        let root = self.tree_loaded_for.clone();
+        let mut paths = Vec::new();
+        collect_tree_paths(&sorted, &mut paths);
+        let mut folder_counts = HashMap::new();
+        let note_count = collect_folder_counts(&sorted, &mut folder_counts);
+        self.tree = Arc::new(sorted);
+        self.note_paths = Arc::new(paths);
+        self.folder_counts = Arc::new(folder_counts);
+        self.note_count = note_count;
+        self.tree_loaded_for = root;
+        self.note_names_stale = true;
+        self.rebuild_filtered_tree();
+        cx.notify();
+    }
+
+    pub(super) fn adopt_tree_empty(&mut self, cx: &mut Context<Self>) {
         self.tree = Arc::new(Vec::new());
         self.note_paths = Arc::new(Vec::new());
         self.folder_counts = Arc::new(HashMap::new());
+        self.note_count = 0;
         self.tree_loaded_for = None;
         self.note_names_stale = true;
+        self.rebuild_filtered_tree();
+        self.refresh_tags(cx);
     }
 
     /// Reloads the tree after a create or delete, whatever the scope.
-    pub(super) fn refresh_tree(&mut self, root: &Path) {
-        self.adopt_tree(root.to_path_buf(), notes_core::load_tree(root));
+    pub(super) fn refresh_tree(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.adopt_tree(root.to_path_buf(), notes_core::load_tree(root), cx);
+    }
+
+    /// Rebuilds the tag scan off the render path: the chips need every note's
+    /// tags, and reading a store of notes inside a frame is a visible hitch
+    /// (the same reason the tree's walk is a background job). Bumped by every
+    /// install, so an older scan that lands late is dropped.
+    ///
+    /// It rides the tree's own occasions — an install, a scope change — and
+    /// never a timer: an unchanged store's poll installs nothing, so it costs
+    /// no walk either.
+    pub(super) fn refresh_tags(&mut self, cx: &mut Context<Self>) {
+        let Some(scope) = self.notes_root() else {
+            self.tag_generation += 1;
+            self.tag_scan = Arc::new(TagScan::default());
+            self.tag_filter = None;
+            self.rebuild_filtered_tree();
+            return;
+        };
+        self.tag_generation += 1;
+        let generation = self.tag_generation;
+        cx.spawn(async move |this, cx| {
+            let scan = cx
+                .background_executor()
+                .spawn(async move { scan_tags(&scope) })
+                .await;
+            let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                // the scope can have moved while the scan ran; a scan of
+                // another root must not filter this list
+                if this.tag_generation != generation {
+                    return;
+                }
+                this.tag_scan = Arc::new(scan);
+                // a tag that left the store takes its selection with it, or
+                // the list would stay empty with no chip to clear it
+                let stale = this
+                    .tag_filter
+                    .as_deref()
+                    .is_some_and(|tag| this.tag_scan.count_of(tag) == 0);
+                if stale {
+                    this.tag_filter = None;
+                }
+                this.rebuild_filtered_tree();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Re-reads the tree and reconciles the open note with the disk. Called by
@@ -171,7 +348,7 @@ impl NotesPage {
                     // the walked names, folders and stamps are what the rows
                     // draw, so an unchanged store must not repaint
                     if scoped && (!quiet || !same_tree(&this.tree, &tree)) {
-                        this.adopt_tree(root, tree);
+                        this.adopt_tree(root, tree, cx);
                         cx.notify();
                     }
                 }
@@ -321,7 +498,7 @@ impl NotesPage {
         self.conflicts.clear();
         self.tree_cursor = None;
         self.expanded.clear();
-        self.adopt_tree_empty();
+        self.adopt_tree_empty(cx);
         self.search_hits.clear();
         self.search_capped = false;
         self.search
@@ -340,7 +517,7 @@ impl NotesPage {
         let display = requested.display().to_string();
         self.store_path_input
             .update(cx, |field, cx| field.set_value(display, window, cx));
-        self.refresh_tree(&requested);
+        self.refresh_tree(&requested, cx);
         self.set_note_window_title(window);
         self.notice(cx, NoticeKind::Info, "notes store changed");
         cx.notify();

@@ -66,7 +66,7 @@ impl NotesPage {
                         &format!("template not applied: {err}"),
                     );
                 }
-                self.refresh_tree(&root);
+                self.refresh_tree(&root, cx);
                 self.create_open = false;
                 self.create_name
                     .update(cx, |f, cx| f.set_value(String::new(), window, cx));
@@ -204,7 +204,7 @@ impl NotesPage {
                 self.notice(cx, NoticeKind::Error, &format!("daily note failed: {err}"));
                 return;
             }
-            self.refresh_tree(&scope);
+            self.refresh_tree(&scope, cx);
             self.expand_to(&path);
             self.remember_expanded();
         }
