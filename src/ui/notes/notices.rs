@@ -33,6 +33,21 @@ impl NotesPage {
             action,
             seq: self.notice_seq,
         });
+        // an error also reaches the desktop while the window is away; the
+        // gate answers `None` on the focused path, so nothing spawns there
+        if let Some(notice) = crate::notify::desktop_copy(
+            kind,
+            text,
+            self.window_focused,
+            crate::notify::gating(self.prefs.desktop_notices),
+            &mut self.notify_dedup,
+        ) && !cx.is_test()
+        {
+            // fire and forget: a missing daemon must never touch a save.
+            // The test scheduler never gets here: a probe must not pop a real
+            // bubble, and its windows report inactive, which would.
+            crate::notify::publish(&notice);
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(ttl).await;
             let _ = this.update(cx, |this: &mut NotesPage, cx| {

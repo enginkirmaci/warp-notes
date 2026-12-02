@@ -663,6 +663,34 @@ impl NotesPage {
         self.notice(cx, NoticeKind::Info, &format!("copied {relative}"));
     }
 
+    /// The head's two export verbs copy the live buffer, not the file: an
+    /// unsaved edit is what the person is looking at. `src/export.rs` owns
+    /// the HTML; this only reads the editor and writes the clipboard.
+    pub(super) fn copy_open_note(&mut self, as_html: bool, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        let title = self
+            .open_note
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled".into());
+        let payload = if as_html {
+            crate::export::to_html(&title, &text)
+        } else {
+            text
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(payload));
+        self.notice(
+            cx,
+            NoticeKind::Info,
+            if as_html {
+                "copied as HTML"
+            } else {
+                "copied as Markdown"
+            },
+        );
+    }
+
     pub(super) fn new_note_here(
         &mut self,
         path: PathBuf,

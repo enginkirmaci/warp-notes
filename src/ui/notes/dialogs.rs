@@ -496,6 +496,32 @@ impl NotesPage {
                     }
                 }),
             ))
+            // the head's verbs menu opens this card for the open note, so the
+            // two export rows live here rather than in a second popover; a
+            // tree row that is not open has no live buffer to copy
+            .when(
+                !is_folder && self.open_note.as_ref() == Some(&path),
+                |card| {
+                    card.child(menu_item(
+                        "notes-menu-copy-markdown",
+                        "Copy as Markdown",
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.row_menu = None;
+                            this.copy_open_note(false, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "notes-menu-copy-html",
+                        "Copy as HTML",
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.row_menu = None;
+                            this.copy_open_note(true, cx);
+                        }),
+                    ))
+                },
+            )
             .child(menu_item(
                 "notes-menu-trash-dialog",
                 "Trash…",

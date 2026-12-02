@@ -4,8 +4,10 @@
 
 pub mod assets;
 pub mod atomic_write;
+pub mod export;
 pub mod logging;
 pub mod notes_store;
+pub mod notify;
 pub mod paths;
 pub mod recovery;
 pub mod templates;

@@ -1,0 +1,542 @@
+//! "Copy as Markdown" / "Copy as HTML": one pure renderer over the live
+//! parser's document, so the two verbs in the editor's head never grow a
+//! markdown scanner of their own (the app's markdown truth is
+//! [`warpui_kit_markdown::live::parse_document`]).
+//!
+//! The HTML is one self-contained file: inline style, no scripts, no fonts
+//! over the network, so a pasted document opens from `file://` with no
+//! daemon. Every text node goes through [`escape`], which is the security
+//! boundary: a note carrying markup must read as text.
+
+use std::fmt::Write as _;
+
+use warpui_kit_markdown::live::{
+    InlineEmphasis, InlineObjectKind, LiveBlockKind, LiveDocument, LiveLine, LiveLineKind,
+    MarkdownLiveKind, parse_document,
+};
+
+/// The document's inline stylesheet: a readable measure, system fonts only,
+/// and the few block shapes the parser emits. `color-scheme` plus one media
+/// query keeps a pasted note readable on a dark desktop too.
+const STYLE: &str = concat!(
+    ":root{color-scheme:light dark}",
+    "body{margin:0;padding:2.5rem 1.25rem;",
+    "font:16px/1.65 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;",
+    "color:#1c1c1e;background:#fff}",
+    "article{max-width:46rem;margin:0 auto}",
+    "h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.6em 0 .6em}",
+    "h1{font-size:1.9rem}h2{font-size:1.5rem}h3{font-size:1.25rem}",
+    "p,li{overflow-wrap:anywhere}",
+    "pre{background:#f3f3f5;border:1px solid #e4e4e7;border-radius:6px;",
+    "padding:.8rem 1rem;overflow-x:auto;font-size:.9em;line-height:1.5}",
+    "code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em}",
+    "p code{background:#f3f3f5;border-radius:4px;padding:.1em .3em}",
+    "blockquote{margin:1em 0;padding-left:1em;border-left:3px solid #d4d4d8;color:#52525b}",
+    "hr{border:0;border-top:1px solid #e4e4e7;margin:1.8em 0}",
+    "ul,ol{padding-left:1.6em}li{margin:.15em 0}",
+    "table{border-collapse:collapse;margin:1em 0}th,td{border:1px solid #e4e4e7;padding:.35em .6em}",
+    ".tag{color:#0a6cff}.wikilink{color:#0a6cff}",
+    ".task{user-select:none;margin-right:.35em}",
+    ".footnote{font-size:.92em;color:#52525b}",
+    "@media (prefers-color-scheme:dark){body{color:#f4f4f5;background:#18181b}",
+    "pre{background:#27272a;border-color:#3f3f46}p code{background:#27272a}",
+    "blockquote{color:#a1a1aa;border-left-color:#3f3f46}hr{border-top-color:#3f3f46}",
+    "th,td{border-color:#3f3f46}}"
+);
+
+/// Renders `text` as one standalone HTML5 page titled `title`.
+///
+/// The walk is the parser's line list: it opens and closes list and
+/// blockquote nesting as the depth changes, emits the multi-line blocks
+/// (frontmatter, code, tables) where they start, and closes everything before
+/// `</body>`. Malformed input cannot panic here: every slice is a range the
+/// parser produced, and empty text is one blank line.
+pub fn to_html(title: &str, text: &str) -> String {
+    let doc = parse_document(text);
+    let mut page = String::new();
+    page.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    page.push_str("<meta name=\"viewport\" content=\"width=device-width\">\n");
+    let _ = writeln!(page, "<title>{}</title>", escape(title));
+    let _ = writeln!(page, "<style>{STYLE}</style>");
+    page.push_str("</head>\n<body>\n<article>\n");
+
+    let mut renderer = Renderer::default();
+    // the multi-line blocks speak once, where their first line is reached
+    let mut block_at: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (index, block) in doc.blocks.iter().enumerate() {
+        if matches!(
+            block.kind,
+            LiveBlockKind::Code { .. } | LiveBlockKind::Frontmatter { .. }
+        ) {
+            block_at.insert(block.lines.start, index);
+        }
+    }
+    let mut line = 0;
+    while line < doc.lines.len() {
+        if let Some(&index) = block_at.get(&line) {
+            let block = &doc.blocks[index];
+            renderer.break_lists(&mut page);
+            match &block.kind {
+                LiveBlockKind::Frontmatter { .. } => {
+                    // metadata is not prose: keep it out of the reading column
+                    // but inside the file, where a later tool can still read it
+                    let raw = escape(&text[block.range.clone()]);
+                    let _ = writeln!(page, "<!-- frontmatter\n{raw}\n-->");
+                }
+                LiveBlockKind::Code { lang } => {
+                    let body = code_body(&doc, text, block.lines.clone());
+                    let class = lang
+                        .as_deref()
+                        .map(|lang| format!(" class=\"language-{}\"", escape(lang)))
+                        .unwrap_or_default();
+                    let _ = writeln!(page, "<pre><code{class}>{}</code></pre>", escape(&body));
+                }
+                _ => {}
+            }
+            line = block.lines.end;
+            continue;
+        }
+        let current = &doc.lines[line];
+        if current.kind == LiveLineKind::IndentedCode {
+            // consecutive indented lines are one block
+            let start = current.range.start;
+            let mut end = current.range.end;
+            let mut next = line + 1;
+            while let Some(following) = doc.lines.get(next)
+                && following.kind == LiveLineKind::IndentedCode
+            {
+                end = following.range.end;
+                next += 1;
+            }
+            renderer.break_lists(&mut page);
+            let _ = writeln!(
+                page,
+                "<pre><code>{}</code></pre>",
+                escape(&text[start..end])
+            );
+            line = next;
+            continue;
+        }
+        renderer.line(&doc, text, current, &mut page);
+        line += 1;
+    }
+    renderer.finish(&mut page);
+
+    page.push_str("</article>\n</body>\n</html>\n");
+    page
+}
+
+/// The body of a fenced block, without the fence lines the parser emits as
+/// `Fence`/`CodeFence`; an unterminated fence simply runs to the end.
+fn code_body(doc: &LiveDocument, text: &str, lines: std::ops::Range<usize>) -> String {
+    let mut body = doc.lines[lines.start + 1..lines.end].to_vec();
+    if body
+        .last()
+        .is_some_and(|line| matches!(line.kind, LiveLineKind::Fence | LiveLineKind::Frontmatter))
+    {
+        body.pop();
+    }
+    body.iter()
+        .map(|line| &text[line.range.clone()])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ListKind {
+    Bullet,
+    Ordered,
+}
+
+/// The open nesting: blockquote depth and one entry per open list level.
+#[derive(Default)]
+struct Renderer {
+    quotes: u8,
+    lists: Vec<(ListKind, bool)>,
+}
+
+impl Renderer {
+    fn line(&mut self, _doc: &LiveDocument, text: &str, line: &LiveLine, out: &mut String) {
+        let depth = line.quote.as_ref().map_or(0, |quote| quote.depth);
+        let content_start = line
+            .quote
+            .as_ref()
+            .map_or(line.range.start, |quote| quote.range.end);
+        match &line.kind {
+            // blank lines and block-owned lines keep the open nesting as it
+            // is: a loose list must not split into one list per gap
+            LiveLineKind::Blank
+            | LiveLineKind::Frontmatter
+            | LiveLineKind::Fence
+            | LiveLineKind::Code => {}
+            LiveLineKind::SetextUnderline => {
+                // the parser already turned the line above into the heading
+            }
+            LiveLineKind::Rule => {
+                self.block(out, depth);
+                out.push_str("<hr>\n");
+            }
+            LiveLineKind::Heading { level, marker } => {
+                self.block(out, depth);
+                let level = (*level).clamp(1, 6);
+                let _ = writeln!(
+                    out,
+                    "<h{level}>{}</h{level}>",
+                    self.inline(text, line, marker.end, line.range.end)
+                );
+            }
+            LiveLineKind::Paragraph => {
+                self.block(out, depth);
+                let body = self.inline(text, line, content_start, line.range.end);
+                let _ = writeln!(out, "<p>{}</p>", body.trim_start());
+            }
+            LiveLineKind::IndentedCode => {}
+            LiveLineKind::FootnoteDefinition { marker, .. } => {
+                self.block(out, depth);
+                let _ = writeln!(
+                    out,
+                    "<p class=\"footnote\">{}{}</p>",
+                    escape(&text[marker.start..marker.end]),
+                    self.inline(text, line, marker.end, line.range.end)
+                );
+            }
+            LiveLineKind::ListContinuation { .. } => {
+                // the item's second paragraph, inside the open <li>
+                if !self.lists.is_empty() {
+                    // the continuation's own indent is source shape, not text
+                    let body = self.inline(text, line, content_start, line.range.end);
+                    out.push(' ');
+                    out.push_str(body.trim_start());
+                }
+            }
+            LiveLineKind::List(item) => {
+                self.sync_quotes(depth, out);
+                self.open_item(out, item.level, item.number.is_some());
+                if let Some(task) = &item.task {
+                    let glyph = if task.is_checked() { "☑" } else { "☐" };
+                    let _ = write!(out, "<span class=\"task\">{glyph}</span>");
+                }
+                out.push_str(&self.inline(text, line, item.content_start(), line.range.end));
+            }
+        }
+    }
+
+    /// A line that is not a list item or its continuation ends every open
+    /// list: their `<li>` has nothing more to hold.
+    fn block(&mut self, out: &mut String, depth: u8) {
+        self.break_lists(out);
+        self.sync_quotes(depth, out);
+    }
+
+    fn break_lists(&mut self, out: &mut String) {
+        while !self.lists.is_empty() {
+            self.close_top(out);
+        }
+    }
+
+    fn sync_quotes(&mut self, depth: u8, out: &mut String) {
+        while self.quotes > depth {
+            out.push_str("</blockquote>\n");
+            self.quotes -= 1;
+        }
+        while self.quotes < depth {
+            out.push_str("<blockquote>\n");
+            self.quotes += 1;
+        }
+    }
+
+    fn open_item(&mut self, out: &mut String, level: u8, ordered: bool) {
+        let level = level as usize;
+        let kind = if ordered {
+            ListKind::Ordered
+        } else {
+            ListKind::Bullet
+        };
+        while self.lists.len() > level + 1 {
+            self.close_top(out);
+        }
+        if self.lists.len() == level + 1 {
+            let (top_kind, li_open) = self.lists[level];
+            if li_open {
+                out.push_str("</li>\n");
+                self.lists[level].1 = false;
+            }
+            if top_kind != kind {
+                self.close_top(out);
+            }
+        }
+        while self.lists.len() < level + 1 {
+            // a level the document skipped (an indented item under a
+            // paragraph) still needs its own container
+            let open_kind = if self.lists.len() == level {
+                kind
+            } else {
+                ListKind::Bullet
+            };
+            out.push_str(match open_kind {
+                ListKind::Ordered => "<ol>\n",
+                ListKind::Bullet => "<ul>\n",
+            });
+            self.lists.push((open_kind, false));
+        }
+        out.push_str("<li>");
+        self.lists[level].1 = true;
+    }
+
+    fn close_top(&mut self, out: &mut String) {
+        if let Some((kind, open)) = self.lists.pop() {
+            if open {
+                out.push_str("</li>\n");
+            }
+            out.push_str(match kind {
+                ListKind::Ordered => "</ol>\n",
+                ListKind::Bullet => "</ul>\n",
+            });
+        }
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        self.break_lists(out);
+        self.sync_quotes(0, out);
+    }
+
+    /// One line's inline content between `start` and `end`: atomic objects
+    /// (links, wikilinks, images) render whole, the spans between them carry
+    /// the emphasis and the escaping.
+    fn inline(&self, text: &str, line: &LiveLine, start: usize, end: usize) -> String {
+        let mut html = String::new();
+        let start = start.max(line.range.start).min(line.range.end);
+        let end = end.max(start).min(line.range.end);
+        let objects: Vec<_> = line
+            .objects
+            .iter()
+            .filter(|object| object.range.start >= start && object.range.end <= end)
+            .collect();
+        let mut cursor = start;
+        for object in objects {
+            html.push_str(&render_spans(line, text, cursor, object.range.start));
+            match &object.kind {
+                InlineObjectKind::Link { url } => {
+                    let label = render_label(line, text, object.range.clone());
+                    let _ = write!(
+                        html,
+                        "<a href=\"{}\">{}</a>",
+                        escape(url),
+                        if label.trim().is_empty() {
+                            escape(url)
+                        } else {
+                            label
+                        }
+                    );
+                }
+                InlineObjectKind::WikiLink { .. } => {
+                    let label = render_label(line, text, object.range.clone());
+                    let _ = write!(html, "<span class=\"wikilink\">{label}</span>");
+                }
+                InlineObjectKind::Image { src, .. } => {
+                    let alt = render_label(line, text, object.range.clone());
+                    let _ = write!(
+                        html,
+                        "<img src=\"{}\" alt=\"{}\">",
+                        escape(src),
+                        escape(&alt)
+                    );
+                }
+            }
+            cursor = object.range.end;
+        }
+        html.push_str(&render_spans(line, text, cursor, end));
+        html
+    }
+}
+
+/// An object's visible label: its `LinkText`, or the `WikiLink` span, with the
+/// emphasis around it. Empty when the construct carries no label text.
+fn render_label(line: &LiveLine, text: &str, range: std::ops::Range<usize>) -> String {
+    let mut label = String::new();
+    for span in &line.spans {
+        if span.range.start >= range.start
+            && span.range.end <= range.end
+            && matches!(
+                span.kind,
+                MarkdownLiveKind::LinkText | MarkdownLiveKind::WikiLink
+            )
+            && span.range.start < span.range.end
+        {
+            label.push_str(&wrap(span.emphasis, escape(&text[span.range.clone()])));
+        }
+    }
+    label
+}
+
+/// The spans between two byte offsets, escaped and styled.
+fn render_spans(line: &LiveLine, text: &str, start: usize, end: usize) -> String {
+    let mut html = String::new();
+    for span in &line.spans {
+        let from = span.range.start.max(start);
+        let to = span.range.end.min(end);
+        if from >= to {
+            continue;
+        }
+        let body = escape(&text[from..to]);
+        let rendered = match span.kind {
+            // hidden source syntax: the live editor fades it, a document
+            // never shows it
+            MarkdownLiveKind::Marker
+            | MarkdownLiveKind::Comment
+            | MarkdownLiveKind::HeadingMarker
+            | MarkdownLiveKind::ListMarker
+            | MarkdownLiveKind::QuoteMarker
+            | MarkdownLiveKind::CodeFence
+            | MarkdownLiveKind::CodeBlock
+            | MarkdownLiveKind::Embed
+            | MarkdownLiveKind::HorizontalRule => continue,
+            MarkdownLiveKind::InlineCode => format!("<code>{body}</code>"),
+            MarkdownLiveKind::WikiLink => format!("<span class=\"wikilink\">{body}</span>"),
+            MarkdownLiveKind::Tag => format!("<span class=\"tag\">{body}</span>"),
+            MarkdownLiveKind::LinkUrl => {
+                format!("<a href=\"{}\">{}</a>", escape(&text[from..to]), body)
+            }
+            MarkdownLiveKind::TaskOpen => "☐ ".to_string(),
+            MarkdownLiveKind::TaskDone => "☑ ".to_string(),
+            _ => body,
+        };
+        html.push_str(&wrap(span.emphasis, rendered));
+    }
+    html
+}
+
+/// The emphasis tags around a run, nesting `strong`, `em`, `s` and `mark`.
+fn wrap(flags: InlineEmphasis, body: String) -> String {
+    if flags == InlineEmphasis::default() {
+        return body;
+    }
+    let mut open = String::new();
+    let mut close = String::new();
+    if flags.bold {
+        open.push_str("<strong>");
+        close.insert_str(0, "</strong>");
+    }
+    if flags.italic {
+        open.push_str("<em>");
+        close.insert_str(0, "</em>");
+    }
+    if flags.strike {
+        open.push_str("<s>");
+        close.insert_str(0, "</s>");
+    }
+    if flags.highlight {
+        open.push_str("<mark>");
+        close.insert_str(0, "</mark>");
+    }
+    format!("{open}{body}{close}")
+}
+
+/// The security boundary: every text node and every attribute value passes
+/// through here, so a note holding markup reads as text.
+fn escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_export_is_a_standalone_escaped_document() {
+        let note =
+            "# Title\n\n<script>alert(1)</script>\n\n- [x] done\n\n```rust\nfn x() {}\n```\n";
+        let html = to_html("Title", note);
+
+        assert!(
+            html.starts_with("<!doctype html>"),
+            "a standalone document names its doctype"
+        );
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(html.contains("<style>"), "the stylesheet travels inline");
+        assert!(
+            !html.contains("<script>alert(1)</script>"),
+            "a note's markup must never become markup"
+        );
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "the script text reads as text: {html}"
+        );
+        assert!(
+            html.contains("<h1>Title</h1>"),
+            "an ATX heading renders as h1: {html}"
+        );
+        assert!(
+            html.contains("<pre><code class=\"language-rust\">fn x() {}</code></pre>"),
+            "a fenced block lands inside pre/code: {html}"
+        );
+        assert!(
+            html.contains("<span class=\"task\">☑</span>"),
+            "a checked task renders its glyph: {html}"
+        );
+        assert!(
+            !html.contains("http://") && !html.contains("https://"),
+            "no font or stylesheet reference may leave the file"
+        );
+        assert!(html.ends_with("</body>\n</html>\n"));
+    }
+
+    #[test]
+    fn html_export_survives_the_empty_and_frontmatter_only_note() {
+        for note in ["", "---\ntitle: Only frontmatter\n---\n", "---\n"] {
+            let html = to_html("Note", note);
+            assert!(html.starts_with("<!doctype html>"), "{note:?}");
+            assert!(html.contains("</article>"), "{note:?}");
+            assert!(html.contains("</body>"), "{note:?}");
+            assert!(html.contains("</html>"), "{note:?}");
+            assert_eq!(
+                html.matches("<blockquote>").count(),
+                html.matches("</blockquote>").count(),
+                "quotes close: {note:?}"
+            );
+            assert_eq!(
+                html.matches("<ul>").count() + html.matches("<ol>").count(),
+                html.matches("</ul>").count() + html.matches("</ol>").count(),
+                "lists close: {note:?}"
+            );
+            assert_eq!(
+                html.matches("<li>").count(),
+                html.matches("</li>").count(),
+                "items close: {note:?}"
+            );
+        }
+        let frontmatter = to_html("Note", "---\ntitle: hidden\n---\n");
+        assert!(
+            frontmatter.contains("<!-- frontmatter"),
+            "frontmatter travels as a comment: {frontmatter}"
+        );
+        assert!(
+            !frontmatter.contains("<p>title:"),
+            "frontmatter is not visible prose: {frontmatter}"
+        );
+    }
+
+    #[test]
+    fn the_sample_document_closes_every_container() {
+        let note = "> a quote\n> > nested\n\n- one\n- two\n  - two point five\n\n1. first\n2. second\n\na paragraph\n\n    indent code\n\n[^1]: note text\n";
+        let html = to_html("Sample", note);
+        for tag in ["ul", "ol", "blockquote", "li"] {
+            assert_eq!(
+                html.matches(&format!("<{tag}>")).count(),
+                html.matches(&format!("</{tag}>")).count(),
+                "{tag} closes: {html}"
+            );
+        }
+        assert!(html.contains("<pre><code>"), "indented code is a block");
+    }
+}

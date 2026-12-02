@@ -400,6 +400,13 @@ pub struct NotesPage {
     notice: Option<Notice>,
     /// The next toast's sequence number.
     notice_seq: u64,
+    /// Whether the window holds the OS focus, as the activation observer last
+    /// saw it. `None` is "no tick yet", which the desktop gate reads as
+    /// focused: a launch that starts visible must not rain bubbles.
+    window_focused: Option<bool>,
+    /// The desktop mirror's dedup memory: one app-wide gate, so a burst of
+    /// identical errors stays one bubble.
+    notify_dedup: crate::notify::Dedup,
     /// A left press landed on the titlebar background; the first move turns
     /// it into a window drag (Linux/macOS — Windows uses the HTCAPTION path).
     titlebar_should_move: bool,
@@ -726,6 +733,8 @@ impl NotesPage {
             palette_scroll: UniformListScrollHandle::default(),
             notice: None,
             notice_seq: 0,
+            window_focused: None,
+            notify_dedup: crate::notify::Dedup::default(),
             titlebar_should_move: false,
         };
         // A store that moved or lost files must not leave dead quick-open
@@ -792,6 +801,9 @@ impl NotesPage {
         // removed outside it, and an externally edited open note must not be
         // overwritten by the next autosave
         cx.observe_window_activation(window, |this, window, cx| {
+            // the desktop mirror reads the same tick instead of a second
+            // observer or a timer: the gate only needs "is the window away"
+            this.window_focused = Some(window.is_window_active());
             if window.is_window_active() {
                 this.refresh_from_disk(window, cx);
             }

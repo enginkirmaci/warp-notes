@@ -93,6 +93,9 @@ pub struct UiPrefs {
     /// a launch that has never been moved (or a pre-geometry file): it opens
     /// centred at the design size.
     pub window_box: Option<WindowBox>,
+    /// Whether an error toast is mirrored to the desktop while the window is
+    /// away (Settings → General).
+    pub desktop_notices: bool,
 }
 
 impl Default for UiPrefs {
@@ -110,6 +113,7 @@ impl Default for UiPrefs {
             store_path: None,
             notes_scope: None,
             window_box: None,
+            desktop_notices: true,
         }
     }
 }
@@ -204,6 +208,8 @@ impl UiPrefs {
             .map(|path| path.trim().to_string())
             .filter(|path| !path.is_empty());
         self.window_box = self.window_box.and_then(WindowBox::sane);
+        // `desktop_notices` needs no clamp: a hand-edited file can only go
+        // wrong by omitting it, and serde's default is the sanitizer there
         self
     }
 }
@@ -275,6 +281,7 @@ mod tests {
                 w: 1280,
                 h: 800,
             }),
+            desktop_notices: false,
         };
         let text = serde_json::to_string(&prefs).unwrap();
         let parsed: UiPrefs = serde_json::from_str(&text).unwrap();
@@ -289,6 +296,7 @@ mod tests {
         assert_eq!(parsed.pinned, vec!["alpha/note.md"]);
         assert_eq!(parsed.store_path.as_deref(), Some("/mnt/notes"));
         assert_eq!(parsed.notes_scope.as_deref(), Some("alpha"));
+        assert!(!parsed.desktop_notices, "the switch round-trips");
         assert_eq!(
             parsed.window_box,
             Some(WindowBox {
@@ -305,6 +313,10 @@ mod tests {
         assert!(legacy.list_visible, "missing keys take the defaults");
         assert_eq!(legacy.section, "notes");
         assert_eq!(legacy.open_note, None);
+        assert!(
+            legacy.desktop_notices,
+            "a file written before the switch mirrors errors"
+        );
         assert_eq!(legacy.expanded, Vec::<String>::new());
         assert!(legacy.recent.is_empty());
         assert!(legacy.pinned.is_empty());

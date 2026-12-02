@@ -133,6 +133,7 @@ impl NotesPage {
                     self.store_row(window, cx),
                     self.trash_row(cx),
                     self.recovery_row(cx),
+                    self.desktop_notices_row(cx),
                     self.text_row(),
                 ]
             }
@@ -329,6 +330,32 @@ impl NotesPage {
         warpui_kit_core::motion::set_reduced(
             on || warpui_kit_core::motion::system_prefers_reduced(),
         );
+        self.prefs.save();
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// The error mirror's master switch: General, because it is about what the
+    /// app does to the desktop, not how it looks.
+    fn desktop_notices_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let on = self.prefs.desktop_notices;
+        kit::switch_row_with_desc(
+            "switch-row-desktop-notices",
+            "Desktop notifications",
+            "settings-row-Desktop notifications",
+            "Mirrors errors (a note that changed on disk, a failed save) while the window is not focused.",
+            on,
+            false,
+            cx.listener(|this, _on: &bool, _window, cx| {
+                this.set_desktop_notices(!this.prefs.desktop_notices, cx);
+            }),
+        )
+    }
+
+    /// The choice applies at once and lands in the prefs file, like the
+    /// motion row beside it.
+    fn set_desktop_notices(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.prefs.desktop_notices = on;
         self.prefs.save();
         cx.refresh_windows();
         cx.notify();

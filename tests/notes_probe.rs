@@ -7425,3 +7425,129 @@ fn emptying_the_trash_can_be_undone(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Copy as HTML takes the live buffer (unsaved edits included), renders the
+/// standalone document through `export::to_html`, and lands it on the
+/// clipboard.
+#[gpui::test]
+fn copy_as_html_puts_a_document_on_the_clipboard(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-copy-html");
+    // a script tag and a fence: the two shapes the escape rule and the block
+    // renderer have to get right
+    let body = "# Note\n\n<script>alert(1)</script>\n\n```rust\nfn x() {}\n```\n";
+    std::fs::write(home.join("notes/projects/alpha/note.md"), body).unwrap();
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    click(cx, "note-verbs");
+    assert!(
+        bounds(cx, "notes-menu-copy-html").is_some(),
+        "the head's verbs menu carries the HTML verb"
+    );
+    assert!(
+        bounds(cx, "notes-menu-copy-markdown").is_some(),
+        "the head's verbs menu carries the Markdown verb"
+    );
+    click(cx, "notes-menu-copy-html");
+    assert!(
+        bounds(cx, "notes-toast").is_some(),
+        "the copy confirms itself"
+    );
+    let toast = _page.read_with(cx, |page, _| page.notice_text_for_probe());
+    assert_eq!(
+        toast.as_deref(),
+        Some("copied as HTML"),
+        "the toast names the format, not the byte count"
+    );
+
+    // gpui's test platform keeps a real clipboard (`current_clipboard_item`),
+    // so the document is read back rather than inferred from the toast
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("a clipboard item");
+    let text = item.entries.iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(text) => Some(text.text.clone()),
+        _ => None,
+    });
+    let copied = text.expect("the clipboard carries the exported text");
+    assert!(
+        copied.starts_with("<!doctype html>"),
+        "the clipboard carries a standalone document, got: {}",
+        &copied[..copied.len().min(60)]
+    );
+    assert!(
+        copied.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "the note's markup reads as text"
+    );
+    assert!(
+        copied.contains("<pre><code class=\"language-rust\">fn x() {}</code></pre>"),
+        "the fence lands in pre/code"
+    );
+    // and the pure function, against the same buffer
+    let rendered = warp_notes::export::to_html("note", body);
+    assert!(rendered.starts_with("<!doctype html>"));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Desktop notifications switch is persisted the moment it flips: Settings
+/// has no Save.
+#[gpui::test]
+fn the_desktop_notices_switch_lands_in_the_prefs_file(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-desktop-notices");
+    let prefs_path = home.join("settings.json");
+    // general now carries five rows, so the window is tall enough to draw the
+    // switch without scrolling the pane
+    let (handle, _page) = open_page_sized(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+        size(px(1000.), px(1000.)),
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "rail-settings");
+    assert!(
+        bounds(cx, "settings-row-Desktop notifications").is_some(),
+        "General carries the row"
+    );
+    let before: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefs_path).unwrap()).unwrap();
+    assert_eq!(
+        before["desktop_notices"], true,
+        "the mirror is on by default"
+    );
+
+    click_str(cx, "switch-Desktop notifications");
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&prefs_path).unwrap()).unwrap();
+    assert_eq!(
+        after["desktop_notices"], false,
+        "flipping the switch writes the prefs file"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

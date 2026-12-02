@@ -119,9 +119,18 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - **Rename rewrites wikilinks** (evidence: `rewrite_links_in_scope`); a link
   that already failed to resolve is left alone, and a conflicted buffer is
   skipped rather than clobbered.
-- Still deferred, by decision: desktop notification mirror, tags and tag
-  filtering (the parser already emits tag spans), sort by modified, drag/drop,
-  note history, export/print, AI actions and orphan-asset cleanup.
+- **The list's order is a pure re-sort, not a re-walk.** `src/ui/notes/tree.rs`
+  sorts folders before notes always, and notes by name or by `modified`
+  descending; both comparators are total (name tie-break) so a sort change
+  re-sorts the tree in hand and never touches the disk. The pinned scope keeps
+  pin order and is not sorted.
+- **Tags come from the parser, and the filter is per window.** `src/tags.rs`
+  reads inline `#tag` spans and frontmatter `tags:`; the scan re-uses search's
+  caps (2000 files, 2 MiB per note) and runs on the background executor, one
+  generation at a time. A filtered note is hidden from the tree only — quick
+  open, tabs and search still reach it.
+- Still deferred, by decision: drag/drop (this gpui rev has no headless drag
+  to prove it with), note history, print, AI actions and orphan-asset cleanup.
 
 ## Do not
 
