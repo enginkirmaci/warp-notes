@@ -41,7 +41,8 @@ needs the usual Wayland/Vulkan development packages.
   order and newest-first, and a chip row carries every `#tag` your notes
   declare (inline or in frontmatter) so one click narrows the tree to it. Both
   are views over the store: a note a chip hides still opens from quick open, a
-  tab or a search hit. Dragging a note or folder onto a folder moves it.
+  tab or a search hit. Dragging a note or folder onto a folder moves it, and
+  `Alt+T` / `Alt+S` reach the chips and the order from the keyboard.
 - **Copy for elsewhere**: the note menu copies the open buffer as Markdown or
   as one self-contained HTML page (inline style, no scripts, no network), so a
   note pastes into a mail or a folder and reads correctly from `file://`.

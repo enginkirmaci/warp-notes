@@ -88,6 +88,18 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
   clears both); do not promise them.
 - `UiPrefs.window_box` is sampled on the existing `DISK_POLL` loop and
   written only when it moved — never per frame, and never with a second timer.
+- **The disk poll stands down while the window is hidden.** `poll_wanted` is
+  the whole rule: `None` (no report yet) polls like a visible window, and only
+  `Some(false)` skips. The catch-up is the visibility observer reconciling once
+  on the frame the window comes back, so nothing a reader would see is skipped.
+  Do not turn this into a longer interval — the poll is 67 µs on a 51-note
+  store and 850 µs on 2000 notes, and `same_tree` already installs nothing when
+  the store did not move.
+- **The list head is its own keyboard pane.** `tag_focus` owns the chip row:
+  `Alt+T` focuses it, `list_nav`'s keys walk the chips, `Enter`/`Space` picks,
+  `Escape` hands the keys back to `list_focus()`. The cursor
+  (`tag_cursor`) and the filter (`tag_filter`) are separate state — moving the
+  cursor must not narrow the list. `Alt+S` toggles `UiPrefs.sort`.
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
@@ -127,10 +139,14 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
   (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,tabs,dialogs,`
-  `trash,recovery,templates,titlebar,store,util,probe,notices}.rs` own their
-  surfaces. Child modules see the ancestor's private fields, so a new field
-  needs no visibility widening; only items crossing *between* sibling modules
-  get `pub(super)`. Put new work in the surface file, not back in the root.
+  `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
+  and `src/ui/notes/titlebar/` is a directory module of its own
+  (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the
+  ancestor's private fields, so a new field needs no visibility widening; an
+  item that a *sibling* of a nested module names must be `pub(in
+  crate::ui::notes)` and re-exported from that module's root — a child cannot
+  re-export past its own parent. Put new work in the surface file, not back in
+  the root.
 - **Tags come from the parser, and the filter is per window.** `src/tags.rs`
   reads inline `#tag` spans and frontmatter `tags:`; the scan re-uses search's
   caps (2000 files, 2 MiB per note) and runs on the background executor, one
