@@ -228,7 +228,7 @@ impl NotesPage {
                 this.handle_tree_key(event, window, cx);
             }))
             // the head: the live counts, the list's tools, then the scope
-            .child(self.render_list_head(counts, can_create, cx))
+            .child(self.render_list_head(counts, can_create, window, cx))
             // inline "new note" form, stacked for the narrow column. Both
             // fields hand Enter up (a single-line input only propagates it),
             // so one handler here makes Enter submit from either of them and
@@ -351,6 +351,7 @@ impl NotesPage {
         &mut self,
         counts: ListCounts,
         can_create: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let page = cx.entity();
@@ -555,8 +556,103 @@ impl NotesPage {
                         },
                     )),
             )
-            .child(self.render_tag_chips(cx))
+            .child(self.render_tag_chips(window, cx))
             .into_any_element()
+    }
+
+    /// The chips the row draws, "All tags" first: the cursor and the drawn
+    /// order are one list, so a chip the arrows step onto is always a chip that
+    /// is on screen.
+    pub(super) fn tag_chip_rows(&self) -> Vec<Option<String>> {
+        let mut rows = vec![None];
+        rows.extend(
+            self.tag_scan
+                .counts
+                .iter()
+                .map(|(tag, _)| Some(tag.clone())),
+        );
+        rows
+    }
+
+    /// Where the chip cursor sits, as an index into [`Self::tag_chip_rows`].
+    /// A tag that left the store (an External edit, a scope change) leaves the
+    /// cursor at the top rather than on a row that no longer draws.
+    fn tag_cursor_index(&self, rows: &[Option<String>]) -> usize {
+        self.tag_cursor
+            .as_ref()
+            .and_then(|cursor| rows.iter().position(|row| row.as_ref() == Some(cursor)))
+            .unwrap_or(0)
+    }
+
+    /// `Alt+T`: put the keys on the chip row. It arms the cursor at the chip
+    /// that is actually selected, so the keyboard opens where the pointer left
+    /// the list — and the row is only drawn while there is something to pick,
+    /// so a store with no tags leaves the chord to do nothing.
+    pub(super) fn focus_tag_chips(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tag_scan.counts.is_empty() {
+            return;
+        }
+        let rows = self.tag_chip_rows();
+        self.tag_cursor = self
+            .tag_filter
+            .clone()
+            .filter(|tag| rows.iter().any(|row| row.as_ref() == Some(tag)));
+        let focus = self.tag_focus.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// The chip row's keys: the same list grammar the tree uses (`list_nav`),
+    /// then `Enter`/`Space` to pick and `Escape` to hand the keys back to the
+    /// list. An arrow that cannot move is consumed anyway, so the key never
+    /// wanders into the tree behind the head.
+    pub(super) fn handle_tag_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            let focus = self.list_focus().clone();
+            window.focus(&focus, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let rows = self.tag_chip_rows();
+        if key == "enter" || key == "space" {
+            let picked = rows
+                .get(self.tag_cursor_index(&rows))
+                .cloned()
+                .unwrap_or_default();
+            // picking the chip that is already on clears the filter, the same
+            // toggle the pointer's press is
+            let next = if self.tag_filter == picked {
+                None
+            } else {
+                picked
+            };
+            self.set_tag_filter(next, cx);
+            // the cursor follows the filter, so `Alt+T` next time opens where
+            // the list actually is
+            self.tag_cursor = self.tag_filter.clone();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(list_key) = list_nav::list_key(event) {
+            let Some(next) = list_nav::step(
+                Some(self.tag_cursor_index(&rows)),
+                rows.len(),
+                list_key,
+                rows.len(),
+            ) else {
+                cx.stop_propagation();
+                return;
+            };
+            self.tag_cursor = rows[next].clone();
+            cx.notify();
+            cx.stop_propagation();
+        }
     }
 
     /// The chip row under the scope row: "All tags" and one chip per tag the
@@ -565,15 +661,29 @@ impl NotesPage {
     /// Only tags that exist get a chip — an empty row would be furniture. A
     /// capped scan says so in one line under the row, because a chip list that
     /// left notes unread must not read as the whole store.
-    pub(super) fn render_tag_chips(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_tag_chips(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // the row is armed exactly when the window says its handle holds the
+        // keys: asking the window is one source of truth, and it cannot lag
+        // the frame it is read in
+        let armed = self.tag_focus.is_focused(window);
         let scan = self.tag_scan.clone();
         if scan.counts.is_empty() && self.tag_filter.is_none() {
             return div().into_any_element();
         }
         let selected = self.tag_filter.clone();
+        let tag_focus = self.tag_focus.clone();
+        let cursor = self.tag_cursor.clone();
         let mut row = div()
             .id("notes-tag-chips")
             .debug_selector(|| "notes-tag-chips".into())
+            .track_focus(&tag_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.handle_tag_key(event, window, cx);
+            }))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -581,6 +691,9 @@ impl NotesPage {
             .gap_1()
             .w_full()
             .min_w_0()
+            // the row reads as armed only while it owns the keys: a permanent
+            // ring would claim a focus the tree has
+            .when(armed, |row| row.rounded(px(4.)).p_1().bg(theme::panel()))
             .child(
                 div()
                     .id("notes-tag-chip-all")
@@ -597,6 +710,11 @@ impl NotesPage {
                     })
                     .when(selected.is_some(), |chip| {
                         chip.bg(theme::raised()).text_color(theme::text_muted())
+                    })
+                    // the armed cursor is a second signal, so the row is
+                    // readable while the filter and the cursor disagree
+                    .when(armed && cursor.is_none(), |chip| {
+                        chip.border_1().border_color(theme::accent())
                     })
                     .hover(|chip| chip.bg(theme::accent_soft()))
                     .text_size(px(theme::font_micro()))
@@ -623,6 +741,9 @@ impl NotesPage {
                     })
                     .when(!picked, |chip| {
                         chip.bg(theme::raised()).text_color(theme::text_muted())
+                    })
+                    .when(armed && cursor.as_deref() == Some(tag.as_str()), |chip| {
+                        chip.border_1().border_color(theme::accent())
                     })
                     .hover(|chip| chip.bg(theme::accent_soft()))
                     .text_size(px(theme::font_micro()))

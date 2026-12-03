@@ -61,6 +61,18 @@ pub(super) fn collect_folder_counts(
     total
 }
 
+/// Whether a poll should do anything for this window's visibility state.
+///
+/// `None` is "the platform has not reported yet", which reads as visible: a
+/// launch that starts on screen must not skip its own first poll, and the
+/// observer only ever narrows what the loop already believes. A hidden window
+/// is the one case where a store walk has no reader, so it is the one case
+/// the loop stands down — the observer reconciles once on the frame it comes
+/// back, which is why standing down hides nothing.
+pub(super) fn poll_wanted(visible: Option<bool>) -> bool {
+    visible != Some(false)
+}
+
 /// Whether two walks of the same root describe the same store. The poll
 /// installs a walked tree only when this says it moved, so an unchanged store
 /// costs a `read_dir` per interval and no repaint: the rows draw names,
@@ -598,5 +610,27 @@ impl NotesPage {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::poll_wanted;
+
+    /// The poll's visibility gate: only a window the compositor is not
+    /// presenting stands the loop down. `None` is the launch's first frame,
+    /// which must poll like a visible one — otherwise a window that opens on
+    /// screen would skip the reconcile that fills it.
+    #[test]
+    fn only_a_hidden_window_stands_the_poll_down() {
+        assert!(
+            poll_wanted(None),
+            "the first frame polls like a visible one"
+        );
+        assert!(poll_wanted(Some(true)), "a presented window polls");
+        assert!(
+            !poll_wanted(Some(false)),
+            "a hidden window has no reader to keep current"
+        );
     }
 }

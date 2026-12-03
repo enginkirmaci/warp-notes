@@ -206,6 +206,18 @@ pub struct NotesPage {
     /// cursor only reads as armed in the scope that has them.
     pinned_focus: gpui::FocusHandle,
     pinned_focused: bool,
+    /// The list head's own focus: the chip row and the order control live
+    /// above the rows, and a keyboard user could not reach them while the
+    /// tree owned every key. `Alt+T` lands here, the arrows walk the chips,
+    /// and `Enter` picks the armed one — the same loop the rows use, one
+    /// surface up.
+    tag_focus: gpui::FocusHandle,
+    /// Which chip the arrows are on, among the drawn chips: `None` is the
+    /// "All tags" chip, `Some(tag)` one of the tag chips. Kept apart from
+    /// `tag_filter`, which is what the list is actually narrowed to: moving
+    /// the cursor must not filter anything until Enter says so, exactly like
+    /// a tree cursor that does not open the note it lands on.
+    tag_cursor: Option<String>,
     /// The window root's focus, so global keys work before a note is open.
     page_focus: gpui::FocusHandle,
     /// The settings pane's scroll handle, same job as `tree_scroll`.
@@ -424,6 +436,14 @@ pub struct NotesPage {
     /// saw it. `None` is "no tick yet", which the desktop gate reads as
     /// focused: a launch that starts visible must not rain bubbles.
     window_focused: Option<bool>,
+    /// Whether the compositor is presenting this window at all, as the
+    /// visibility observer last said. A hidden window (minimised, or on a
+    /// workspace that is not shown) has nothing to keep current: the poll
+    /// stands down and the first frame after it comes back reconciles once,
+    /// so an unseen window does not walk the store every two seconds.
+    /// `None` before the first report reads as visible, because a launch that
+    /// starts on screen must not skip its first poll.
+    window_visible: Option<bool>,
     /// The desktop mirror's dedup memory: one app-wide gate, so a burst of
     /// identical errors stays one bubble.
     notify_dedup: crate::notify::Dedup,
@@ -614,6 +634,15 @@ impl NotesPage {
             .collect();
         let list_visible = prefs.list_visible;
         let tree_focus = cx.focus_handle();
+        // the list head's own focus, beside the two lists it heads: the chips
+        // and the order control are their own surface, so they get their own
+        // handle rather than borrowing the tree's (which would make Alt+T
+        // indistinguishable from clicking a row)
+        // the chip row's handle: no callback, because this gpui's focus
+        // listeners fire from the frame's focus-path bookkeeping and the row
+        // is judged by `is_focused` at draw time instead. One source of truth,
+        // and it cannot lag the frame it is read in.
+        let tag_focus = cx.focus_handle();
         cx.on_focus(&tree_focus, window, |this, _, cx| {
             this.tree_focused = true;
             cx.notify();
@@ -670,6 +699,8 @@ impl NotesPage {
             tree_cursor: None,
             pinned_focus,
             pinned_focused: false,
+            tag_focus,
+            tag_cursor: None,
             page_focus: cx.focus_handle(),
             settings_scroll: ScrollHandle::default(),
             tree: Arc::new(Vec::new()),
@@ -759,6 +790,7 @@ impl NotesPage {
             notice: None,
             notice_seq: 0,
             window_focused: None,
+            window_visible: None,
             notify_dedup: crate::notify::Dedup::default(),
             titlebar_should_move: false,
         };
@@ -830,6 +862,21 @@ impl NotesPage {
             // observer or a timer: the gate only needs "is the window away"
             this.window_focused = Some(window.is_window_active());
             if window.is_window_active() {
+                this.refresh_from_disk(window, cx);
+            }
+        })
+        .detach();
+        // A hidden window has no reader, so its poll costs a store walk for
+        // nobody: the visibility is the right signal, not the focus, because a
+        // window on a workspace that is not shown is unfocused *and*
+        // unpresented, and only the second one means "do not bother". The
+        // catch-up lands on the frame the window comes back on, so a note
+        // written while it was away is there by the time it is looked at.
+        cx.observe_window_visibility(window, |this, visibility, window, cx| {
+            let visible = visibility.is_visible();
+            let came_back = this.window_visible == Some(false) && visible;
+            this.window_visible = Some(visible);
+            if came_back {
                 this.refresh_from_disk(window, cx);
             }
         })
@@ -1057,6 +1104,21 @@ impl Render for NotesPage {
                 {
                     let delta = if event.keystroke.key == "left" { -1 } else { 1 };
                     this.go_history(delta, window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.alt && event.keystroke.key == "t" {
+                    // the list head's chips are above the rows, out of the
+                    // Tab order the two panes define; this chord is how a
+                    // keyboard user reaches them without a pointer
+                    this.focus_tag_chips(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.alt && event.keystroke.key == "s" {
+                    // and the order control beside them: two choices, one
+                    // toggle, so no menu is worth opening for it
+                    let next = match this.note_sort() {
+                        notes_core::NoteSort::Name => notes_core::NoteSort::Modified,
+                        notes_core::NoteSort::Modified => notes_core::NoteSort::Name,
+                    };
+                    this.set_note_sort(next, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "," {
                     this.set_section(

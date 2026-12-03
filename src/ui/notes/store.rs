@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::probe::find_tree_item;
-use super::util::{collect_folder_counts, collect_tree_paths, same_tree};
+use super::util::{collect_folder_counts, collect_tree_paths, poll_wanted, same_tree};
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
 impl NotesPage {
@@ -292,6 +292,12 @@ impl NotesPage {
     /// real whether the user saw it, and the alternative is autosave
     /// overwriting it a second later.
     pub(super) fn poll_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a window nobody is showing has no reader: the visibility observer
+        // catches it up on the frame it comes back, so skipping here hides no
+        // change that would ever be looked at
+        if !poll_wanted(self.window_visible) {
+            return;
+        }
         // the file dialog (or any modal card) is not a moment to swap the
         // tree under the pointer
         if self.prompt.is_some()

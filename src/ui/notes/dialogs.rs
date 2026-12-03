@@ -57,6 +57,8 @@ pub(super) const TREE_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+D", "Duplicate"),
     ("Shift+F10", "Row actions menu"),
     ("Ctrl+N", "New note"),
+    ("Alt+T", "Focus the tag chips"),
+    ("Alt+S", "Switch the tree's order"),
     ("Ctrl+\\", "Toggle the list"),
 ];
 

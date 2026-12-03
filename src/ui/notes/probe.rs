@@ -238,6 +238,21 @@ impl NotesPage {
             .collect()
     }
 
+    /// The chip row's focus handle: the probe asks the window whether the
+    /// keys really went there, which is the same question the row's own
+    /// emphasis asks at draw time.
+    #[doc(hidden)]
+    pub fn tag_focus_handle(&self) -> gpui::FocusHandle {
+        self.tag_focus.clone()
+    }
+
+    /// Which chip the arrows are on, `None` for "All tags" — for the same
+    /// probe, which proves the cursor and the filter are separate state.
+    #[doc(hidden)]
+    pub fn tag_cursor_for_probe(&self) -> Option<String> {
+        self.tag_cursor.clone()
+    }
+
     /// Picks a chip the way its click does — for probes with no pointer
     /// reach into the row (and for the persists-to-prefs assertion).
     #[doc(hidden)]

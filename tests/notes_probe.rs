@@ -8388,3 +8388,196 @@ fn a_drop_that_could_not_move_says_why(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[gpui::test]
+fn alt_t_arms_the_tag_chips_and_the_arrows_walk_them(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tag-keys");
+    let alpha = home.join("notes/projects/alpha");
+    // the seeded fixture is replaced wholesale, so the folder has to come back
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("one.md"), "# One\n\n#ideas #work\n").unwrap();
+    std::fs::write(alpha.join("two.md"), "# Two\n\n#ideas\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+    assert!(
+        !page
+            .read_with(cx, |page, _| page.tag_counts_for_probe())
+            .is_empty(),
+        "the scan landed before the keys are asked for"
+    );
+
+    // Alt+T is the way in: the chords live in the page root, so the tree's
+    // focus does not have to be given up by hand first
+    cx.simulate_keystrokes("alt-t");
+    // the focus callbacks land on a deferred task, so the frame is drawn after
+    // the queue drains — the same order every focus probe here uses
+    cx.run_until_parked();
+    draw(cx);
+    let handle = page.read_with(cx, |page, _| page.tag_focus_handle());
+    assert!(
+        cx.update(|window, _| handle.is_focused(window)),
+        "Alt+T lands on the chip row"
+    );
+
+    // the chips draw in scan order (count desc, then name): #ideas 2, #work 1
+    // — plus the "All tags" chip in front of them
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_cursor_for_probe()),
+        Some("ideas".to_string()),
+        "one step down lands on the first tag chip"
+    );
+
+    // Enter picks the armed chip, and the list narrows around it
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_filter_for_probe()),
+        Some("ideas".to_string()),
+        "Enter applies the chip the cursor is on"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe())
+            .contains("#ideas"),
+        "the head follows the filter the keyboard set"
+    );
+
+    // Escape hands the keys back to the list it heads
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        !cx.update(|window, _| handle.is_focused(window)),
+        "Escape leaves the chip row"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn a_store_with_no_tags_has_no_chip_row_to_focus(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-no-tags");
+    let alpha = home.join("notes/projects/alpha");
+    // the seeded fixture is replaced wholesale, so the folder has to come back
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("plain.md"), "# Plain\n\nno tags here\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert!(
+        page.read_with(cx, |page, _| page.tag_counts_for_probe())
+            .is_empty(),
+        "a note with no tag declares none"
+    );
+
+    // the chord is a no-op rather than a focus move onto a row that is not
+    // drawn: a keyboard user must not land in an invisible surface
+    let handle = page.read_with(cx, |page, _| page.tag_focus_handle());
+    cx.simulate_keystrokes("alt-t");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|window, _| handle.is_focused(window)),
+        "Alt+T does nothing while the chip row is not drawn"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn alt_s_switches_the_trees_order(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-alt-s");
+    let alpha = home.join("notes/projects/alpha");
+    // the seeded fixture is replaced wholesale, so the folder has to come back
+    std::fs::remove_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&alpha).unwrap();
+    stamp_note(&alpha.join("aaa-old.md"), "# Old\n", 1_000);
+    stamp_note(&alpha.join("zzz-new.md"), "# New\n", 9_000);
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        page.read_with(cx, |page, _| page.note_sort_for_probe()),
+        "name",
+        "a launch opens in name order"
+    );
+
+    cx.simulate_keystrokes("alt-s");
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.note_sort_for_probe()),
+        "modified",
+        "Alt+S toggles to newest-first"
+    );
+    // and it lands in the prefs, because the order is a remembered choice
+    assert!(
+        std::fs::read_to_string(home.join("settings.json"))
+            .unwrap_or_default()
+            .contains("\"modified\""),
+        "the chord writes through like the control does"
+    );
+
+    cx.simulate_keystrokes("alt-s");
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.note_sort_for_probe()),
+        "name",
+        "the chord is a toggle, not a one-way move"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
