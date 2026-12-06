@@ -122,6 +122,13 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - **Delete is immediate plus Undo**, not a confirmation dialog: the note goes
   to Trash and the toast offers Undo for eight seconds; the Trash card is the
   recovery surface.
+- **Every buffer a Trash takes with the entry is parked first.**
+  `trash_path` writes the open buffer, then calls `park_scope`, which writes a
+  recovery copy for every `dirty` path equal to or under the trashed entry and
+  only then drops it. `dirty` also holds notes that are *not* open (a parked
+  conflict never writes a recovery file of its own), and the Trash moves their
+  only disk copy, so a `retain` without the park destroys the text. The park
+  runs on the success path only: a failed Trash leaves the editor as it was.
 - **Search is store-wide by default.** The popup's scope chip narrows it to
   the pinned repo; opening a hit outside the tree scope drops the pin so the
   tree and the open note agree.
@@ -130,7 +137,17 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   folder picker and the search results all share it.
 - **Rename rewrites wikilinks** (evidence: `rewrite_links_in_scope`); a link
   that already failed to resolve is left alone, and a conflicted buffer is
-  skipped rather than clobbered.
+  skipped rather than clobbered. The open buffer is one editor edit on the
+  frame that confirms (so `Ctrl+Z` restores the old targets); the disk pass
+  walks the scope on the background executor behind a generation, and each
+  note goes through `write_checked`, so a file that changed during the walk is
+  a conflict. The toast lands with the pass, not before it.
+- **The drawn tree's membership is a set, not a walk.** `note_membership` is
+  built by `adopt_tree_sorted`/`rebuild_filtered_tree` and read by the head's
+  counts and `pinned_rows`; both run per frame, and under a chip a walk of the
+  tree is `O(pins x notes)`. `tests/notes_probe.rs`'s counts probe asserts the
+  per-frame path moved neither build counter nor the thread-local note-path
+  walk counter — do not reintroduce a `collect_note_paths` call in a frame.
 - **The list's order is a pure re-sort, not a re-walk.**
   `notes_store::sort_tree` is the order: folders before notes always, then
   notes by name or by `modified` descending; both comparators are total
@@ -166,6 +183,12 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   self-contained HTML page; every text node goes through `escape`, so a note
   carrying `<script>` reads as text. There is no second markdown scanner and no
   file-writing export.
+- **An export never acts on the reader.** Escaping is right for text and wrong
+  for an attribute that *runs*: `safe_href` allows only `http:`/`https:`/
+  `mailto:` and relative paths or `#anchor`, so `[x](javascript:…)` exports as
+  its label in a `.link-off` span instead of a live anchor, and an image is
+  never fetched — a remote or local `src` is omitted and its alt text stands
+  in; only a `data:image/…` URI, which *is* the image, keeps an `<img>`.
 - **Only errors mirror to the desktop, only while the window is away.**
   `src/notify.rs` is the pure gate over the suite's
   `warpui_kit_platform::desktop_notify`; the focus bit comes from the existing

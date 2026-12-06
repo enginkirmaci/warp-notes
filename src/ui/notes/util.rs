@@ -9,8 +9,8 @@ use std::sync::Arc;
 use warpui_kit_markdown::live::InlineObjectKind;
 use warpui_kit_markdown::{note_key, parse_document};
 
-use super::NotesPage;
 use super::editor::{BACKLINK_CAP, Backlink};
+use super::{NotesPage, NoticeKind};
 
 /// What a rename's link pass changed.
 #[derive(Clone, Copy, Debug, Default)]
@@ -19,24 +19,29 @@ pub(super) struct LinkRewrite {
     pub(super) skipped: usize,
 }
 
+thread_local! {
+    /// How many times a tree was flattened into note paths on this thread.
+    /// The drawn tree's membership test is a cached set exactly because each
+    /// of these allocates one `PathBuf` per note; the headless probe reads
+    /// this around a repaint to prove no frame walks the tree. A thread-local
+    /// keeps the count on the frame's own thread, so a background scan that
+    /// walks for another reason cannot make the assertion flaky.
+    static NOTE_PATH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many note-path walks this thread has run — instrumentation for the
+/// probe that proves the list head reads the cache instead of walking.
+pub(super) fn note_path_walks() -> usize {
+    NOTE_PATH_WALKS.with(std::cell::Cell::get)
+}
+
 pub(super) fn collect_note_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<PathBuf>) {
+    NOTE_PATH_WALKS.with(|walks| walks.set(walks.get() + 1));
     for item in items {
         if item.is_folder {
             collect_note_paths(&item.children, out);
         } else {
             out.push(item.full_path.clone());
-        }
-    }
-}
-
-/// Every path the tree holds — folders included. The pinned scope draws the
-/// notes that are still in the tree, so its row list is a membership test
-/// against this rather than a second walk.
-pub(super) fn collect_tree_paths(items: &[Arc<notes_core::NotesTreeItem>], out: &mut Vec<PathBuf>) {
-    for item in items {
-        out.push(item.full_path.clone());
-        if item.is_folder {
-            collect_tree_paths(&item.children, out);
         }
     }
 }
@@ -415,6 +420,65 @@ pub(super) fn backlinks_for(
     (links, capped)
 }
 
+/// What the rename's link pass may do to one note on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DiskRewrite {
+    /// Links whose target changed.
+    pub(super) updated: usize,
+    /// The file moved between the read and the write, so it was left alone
+    /// for its own next save to decide.
+    pub(super) conflicted: bool,
+}
+
+/// Rewrites `path`'s wikilinks for one rename, if it carries any, without ever
+/// writing over a file that changed under the read.
+///
+/// This is the per-file half of the rename pass and it is pure over the
+/// filesystem, so the background walk and the probe can both run it: the
+/// tree, the stems and every note read happen in one place. `write_checked`
+/// is the app's own conflict rule — a note another window (or an editor)
+/// touched while this pass was reading it is a conflict, not a clobber.
+pub(super) fn rewrite_note_links(
+    path: &Path,
+    old: &str,
+    new: &str,
+    is_folder: bool,
+    stems: &HashSet<String>,
+) -> DiskRewrite {
+    let Ok((text, meta)) = notes_core::read_with_meta(path) else {
+        return DiskRewrite::default();
+    };
+    let (rewritten, count) = rewrite_links_in_text(&text, old, new, is_folder, stems);
+    if count == 0 {
+        return DiskRewrite::default();
+    }
+    commit_note_rewrite(path, &rewritten, meta, count)
+}
+
+/// [`rewrite_note_links`]'s write half, split out so the interleaving it
+/// guards is testable: `meta` is the identity the text was read at, and a file
+/// that no longer matches it is a conflict instead of a clobber.
+fn commit_note_rewrite(
+    path: &Path,
+    rewritten: &str,
+    meta: notes_core::FileMeta,
+    count: usize,
+) -> DiskRewrite {
+    let mut done = DiskRewrite::default();
+    match NotesPage::write_checked(path, rewritten, Some(meta)) {
+        Ok(true) => done.updated = count,
+        Ok(false) => {
+            done.conflicted = true;
+            tracing::warn!(
+                "{} changed on disk; its links were left alone",
+                path.display()
+            );
+        }
+        Err(err) => tracing::warn!("could not rewrite the links in {}: {err}", path.display()),
+    }
+    done
+}
+
 impl NotesPage {
     pub(super) fn open_note_anywhere(
         &mut self,
@@ -538,7 +602,21 @@ impl NotesPage {
     /// edit, so Ctrl+Z brings the old targets back), every other note on disk
     /// — but never over a dirty or conflicted buffer, which is parked until
     /// its own save decides. Mirrors `backlinks_for`'s walk, so the hidden app
-    /// folder stays out and the count matches what the Links panel lost.
+    /// folder stays out.
+    ///
+    /// The disk half is a background job, like every other whole-store walk in
+    /// this app: it used to read and write every note inside the rename
+    /// dialog's own callback, so a large store froze on a keystroke. The walk
+    /// carries a generation, so a second rename (or a scope change) drops the
+    /// older answer instead of reporting it over the newer one. Each note is
+    /// written through [`rewrite_note_links`], i.e. through `write_checked`:
+    /// one that changed while the pass was reading it is a conflict, never an
+    /// overwrite.
+    ///
+    /// The open buffer is rewritten here, synchronously, because it is the one
+    /// note the user is looking at and an undoable edit has to land in the
+    /// editor this frame. Its stems come from the tree already in hand — no
+    /// second disk walk. The disk pass reports the rest when it lands.
     pub(super) fn rewrite_links_in_scope(
         &mut self,
         scope: &Path,
@@ -554,76 +632,233 @@ impl NotesPage {
             link_stem(scope, old, is_folder),
             link_stem(scope, new, is_folder),
         ) else {
+            // nothing under `new` to rewrite; the rename still happened, and
+            // its toast must not wait for a pass that will never land
+            self.report_rename_links(done, cx);
             return done;
         };
-        let mut paths = Vec::new();
-        collect_note_paths(&notes_core::load_tree(scope), &mut paths);
+        // the names a link resolves against, from the tree this window already
+        // holds: the walk that installed it is the only one this rewrite pays
         let mut stems = HashSet::new();
+        let mut paths = Vec::new();
+        collect_note_paths(&self.tree, &mut paths);
         for path in &paths {
             if let Some(name) = path.file_name() {
                 stems.insert(note_key(&name.to_string_lossy()));
             }
         }
-        // the renamed note still answers to its old name in this walk: the
+        // the renamed note still answers to its old name in this pass: the
         // tree on disk already says `new`, and its old links must resolve
         if let Some(name) = old.file_name() {
             stems.insert(note_key(&name.to_string_lossy()));
         }
-
-        for path in paths {
-            let open = self.open_note.as_deref() == Some(path.as_path());
-            if open {
+        if self.open_note.is_some() {
+            // the open note's links change through the editor, not the disk:
+            // one edit, one undo, and the normal save path decides whether it
+            // lands
+            if self.conflict {
                 // a conflicted buffer is never written over: its own Reload /
                 // Overwrite decides, and the toast says the links wait
-                if self.conflict {
-                    done.skipped += 1;
-                    continue;
-                }
+                done.skipped += 1;
+            } else {
                 let text = self.editor.read(cx).value().to_string();
                 let edits = link_edits(&text, &old_key, &new_key, is_folder, &stems);
-                if edits.is_empty() {
-                    continue;
-                }
-                done.updated += edits.len();
-                let rewritten = splice_links(&text, &edits);
-                let caret = map_caret(self.editor.read(cx).selected_range().end, &edits);
-                self.editor.update(cx, |state, cx| {
-                    // replace_all keeps the undo stack, unlike set_value
-                    state.replace_all(rewritten.as_str(), window, cx);
-                    state.set_selected_range(caret..caret, cx);
-                });
-                // the edit is now the buffer, so the normal save path writes
-                // it — the disk never learns the new targets from a blind
-                // write, and Ctrl+Z still reaches the old text
-                self.save_current(cx);
-                continue;
-            }
-            if self.dirty.contains_key(&path) || self.conflicts.contains(&path) {
-                done.skipped += 1;
-                continue;
-            }
-            let Ok(text) = notes_core::read_note(&path) else {
-                continue;
-            };
-            let (rewritten, count) =
-                rewrite_links_in_text(&text, &old_key, &new_key, is_folder, &stems);
-            if count == 0 {
-                continue;
-            }
-            match notes_core::write_note(&path, &rewritten) {
-                Ok(()) => done.updated += count,
-                Err(err) => {
-                    tracing::warn!("could not rewrite the links in {}: {err}", path.display())
+                if !edits.is_empty() {
+                    done.updated += edits.len();
+                    let rewritten = splice_links(&text, &edits);
+                    let caret = map_caret(self.editor.read(cx).selected_range().end, &edits);
+                    self.editor.update(cx, |state, cx| {
+                        // replace_all keeps the undo stack, unlike set_value
+                        state.replace_all(rewritten.as_str(), window, cx);
+                        state.set_selected_range(caret..caret, cx);
+                    });
+                    // the edit is the buffer now, so the normal save path
+                    // writes it — the disk never learns the new targets from a
+                    // blind write, and Ctrl+Z still reaches the old text
+                    self.save_current(cx);
                 }
             }
         }
+
+        // every other note is the background job's business: it walks the
+        // scope for its own stems, so the two halves cannot disagree about
+        // which links resolve
+        let scope = scope.to_path_buf();
+        let open = self.open_note.clone();
+        let parked: HashSet<PathBuf> = self
+            .dirty
+            .keys()
+            .chain(self.conflicts.iter())
+            .cloned()
+            .collect();
+        let old_name = old
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
+        self.link_rewrite_generation += 1;
+        let generation = self.link_rewrite_generation;
+        cx.spawn(async move |this, cx| {
+            let links = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut paths = Vec::new();
+                    collect_note_paths(&notes_core::load_tree(&scope), &mut paths);
+                    let mut stems = HashSet::new();
+                    for path in &paths {
+                        if let Some(name) = path.file_name() {
+                            stems.insert(note_key(&name.to_string_lossy()));
+                        }
+                    }
+                    if let Some(name) = old_name {
+                        stems.insert(note_key(&name));
+                    }
+                    let mut links = LinkRewrite::default();
+                    for path in paths {
+                        // the open buffer was rewritten above; a dirty or
+                        // conflicted one is parked until its own save decides
+                        if open.as_deref() == Some(path.as_path()) {
+                            continue;
+                        }
+                        if parked.contains(&path) {
+                            links.skipped += 1;
+                            continue;
+                        }
+                        let one = rewrite_note_links(&path, &old_key, &new_key, is_folder, &stems);
+                        links.updated += one.updated;
+                        if one.conflicted {
+                            links.skipped += 1;
+                        }
+                    }
+                    links
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                // a newer rename (or a moved scope) owns the answer
+                if this.link_rewrite_generation != generation {
+                    return;
+                }
+                this.report_rename_links(links, cx);
+            });
+        })
+        .detach();
         done
+    }
+
+    /// Reports a landed link pass as the rename's own toast: the noun the
+    /// rename set (`note`/`folder`), the links it moved and the unsaved
+    /// buffers it had to leave for their own save.
+    ///
+    /// Called from the background job's landing, so the notice follows the
+    /// answer instead of running ahead of it: the count is what the disk pass
+    /// actually wrote, not what a synchronous race happened to find first.
+    pub(super) fn report_rename_links(&mut self, links: LinkRewrite, cx: &mut Context<Self>) {
+        let noun = self.rename_pending.take().unwrap_or_else(|| "entry".into());
+        let mut text = format!(
+            "{noun} renamed · {} {} updated",
+            links.updated,
+            if links.updated == 1 { "link" } else { "links" }
+        );
+        if links.skipped > 0 {
+            text.push_str(&format!(
+                " · {} unsaved {} skipped",
+                links.skipped,
+                if links.skipped == 1 { "note" } else { "notes" }
+            ));
+        }
+        self.notice(cx, NoticeKind::Info, &text);
+        // a panel that listed the old edges re-walks: it is a background scan
+        // of its own, so the frame that shows the toast does not pay for it
+        if links.updated > 0 || self.context_open {
+            self.refresh_backlinks(cx);
+        }
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::poll_wanted;
+    use super::{DiskRewrite, commit_note_rewrite, poll_wanted, rewrite_note_links};
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    fn scratch(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{:04x}",
+            std::process::id(),
+            crate::notes_store::paste_rand16()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stems(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A note with no link to move is never written at all.
+    #[test]
+    fn a_note_without_the_link_is_not_rewritten() {
+        let root = scratch("warp-notes-link-plain");
+        let note = root.join("plain.md");
+        std::fs::write(&note, "no links here\n").unwrap();
+        let done = rewrite_note_links(&note, "alpha", "gamma", false, &stems(&["alpha"]));
+        assert_eq!(done, DiskRewrite::default());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "no links here\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The rename's disk pass is a checked write: a note that changed after
+    /// the pass read it is a conflict, not a clobber. The test drives the
+    /// interleaving by hand — `read_with_meta`, an outside write, then the
+    /// pass's own write — which is exactly what the background job would hit
+    /// when an editor saves during the walk.
+    #[test]
+    fn a_link_rewrite_never_clobbers_an_edit_that_landed_first() {
+        let root = scratch("warp-notes-link-race");
+        let note = root.join("beta.md");
+        std::fs::write(&note, "see [[alpha]]\n").unwrap();
+
+        let (text, baseline) = crate::notes_store::read_with_meta(&note).unwrap();
+        let (rewritten, count) =
+            super::rewrite_links_in_text(&text, "alpha", "gamma", false, &stems(&["alpha"]));
+        assert_eq!(count, 1);
+        assert_eq!(rewritten, "see [[gamma]]\n");
+
+        // the outside edit lands between the read and the write
+        std::fs::write(&note, "see [[alpha]] and a newer sentence\n").unwrap();
+        let done = commit_note_rewrite(&note, &rewritten, baseline, count);
+        assert_eq!(
+            done,
+            DiskRewrite {
+                updated: 0,
+                conflicted: true
+            },
+            "the stale baseline is a conflict, not a write"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "see [[alpha]] and a newer sentence\n",
+            "the external edit survives"
+        );
+
+        // with no interleaving the same rewrite lands and is counted
+        let (text, baseline) = crate::notes_store::read_with_meta(&note).unwrap();
+        let (rewritten, count) =
+            super::rewrite_links_in_text(&text, "alpha", "gamma", false, &stems(&["alpha"]));
+        let done = commit_note_rewrite(&note, &rewritten, baseline, count);
+        assert_eq!(
+            done,
+            DiskRewrite {
+                updated: 1,
+                conflicted: false
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "see [[gamma]] and a newer sentence\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// The poll's visibility gate: only a window the compositor is not
     /// presenting stands the loop down. `None` is the launch's first frame,

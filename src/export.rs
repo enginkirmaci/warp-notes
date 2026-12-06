@@ -6,7 +6,10 @@
 //! The HTML is one self-contained file: inline style, no scripts, no fonts
 //! over the network, so a pasted document opens from `file://` with no
 //! daemon. Every text node goes through [`escape`], which is the security
-//! boundary: a note carrying markup must read as text.
+//! boundary: a note carrying markup must read as text. The two attributes
+//! that *act* — `href` and `src` — have a boundary of their own: [`safe_href`]
+//! keeps a link to a real destination scheme and neutralizes everything else,
+//! and an image is never fetched from a URL at all.
 
 use std::fmt::Write as _;
 
@@ -36,12 +39,16 @@ const STYLE: &str = concat!(
     "ul,ol{padding-left:1.6em}li{margin:.15em 0}",
     "table{border-collapse:collapse;margin:1em 0}th,td{border:1px solid #e4e4e7;padding:.35em .6em}",
     ".tag{color:#0a6cff}.wikilink{color:#0a6cff}",
+    // a link with no destination keeps its words: it reads as prose, not as a
+    // control that promises a page it cannot open
+    ".link-off{text-decoration:underline dotted;color:inherit}",
+    ".image-off{color:#52525b;font-size:.92em}",
     ".task{user-select:none;margin-right:.35em}",
     ".footnote{font-size:.92em;color:#52525b}",
     "@media (prefers-color-scheme:dark){body{color:#f4f4f5;background:#18181b}",
     "pre{background:#27272a;border-color:#3f3f46}p code{background:#27272a}",
     "blockquote{color:#a1a1aa;border-left-color:#3f3f46}hr{border-top-color:#3f3f46}",
-    "th,td{border-color:#3f3f46}}"
+    "th,td{border-color:#3f3f46}.image-off{color:#a1a1aa}}"
 );
 
 /// Renders `text` as one standalone HTML5 page titled `title`.
@@ -390,16 +397,24 @@ impl Renderer {
             match &object.kind {
                 InlineObjectKind::Link { url } => {
                     let label = render_label(line, text, object.range.clone());
-                    let _ = write!(
-                        html,
-                        "<a href=\"{}\">{}</a>",
-                        escape(url),
-                        if label.trim().is_empty() {
-                            escape(url)
-                        } else {
-                            label
+                    let shown = if label.trim().is_empty() {
+                        escape(url)
+                    } else {
+                        label
+                    };
+                    match safe_href(url) {
+                        // only a destination the reader could open as a page:
+                        // `javascript:`/`data:`/`vbscript:` are text, not links
+                        Some(href) => {
+                            let _ = write!(html, "<a href=\"{}\">{shown}</a>", escape(&href));
                         }
-                    );
+                        // a neutralized link keeps its words but not a live
+                        // anchor: `href="#"` would still read as a link the
+                        // user can press, and there is nowhere to go
+                        None => {
+                            let _ = write!(html, "<span class=\"link-off\">{shown}</span>");
+                        }
+                    }
                 }
                 InlineObjectKind::WikiLink { .. } => {
                     let label = render_label(line, text, object.range.clone());
@@ -407,12 +422,32 @@ impl Renderer {
                 }
                 InlineObjectKind::Image { src, .. } => {
                     let alt = render_label(line, text, object.range.clone());
-                    let _ = write!(
-                        html,
-                        "<img src=\"{}\" alt=\"{}\">",
-                        escape(src),
-                        escape(&alt)
-                    );
+                    // the self-contained contract wins over the picture: an
+                    // `<img src>` is fetched when the page opens, so a remote
+                    // URL is a beacon and a local one is a path that means
+                    // nothing outside this machine. A data URI already is the
+                    // image, so it travels; everything else is its alt text.
+                    if is_data_image(src) {
+                        let _ = write!(
+                            html,
+                            "<img src=\"{}\" alt=\"{}\">",
+                            escape(src),
+                            escape(&alt)
+                        );
+                    } else {
+                        // no `title` either: the URL is what would have been
+                        // fetched, and the page has nothing to say about a
+                        // picture it cannot show
+                        let _ = write!(
+                            html,
+                            "<span class=\"image-off\">{}</span>",
+                            if alt.trim().is_empty() {
+                                "image".to_string()
+                            } else {
+                                alt
+                            }
+                        );
+                    }
                 }
             }
             cursor = object.range.end;
@@ -467,7 +502,13 @@ fn render_spans(line: &LiveLine, text: &str, start: usize, end: usize) -> String
             MarkdownLiveKind::WikiLink => format!("<span class=\"wikilink\">{body}</span>"),
             MarkdownLiveKind::Tag => format!("<span class=\"tag\">{body}</span>"),
             MarkdownLiveKind::LinkUrl => {
-                format!("<a href=\"{}\">{}</a>", escape(&text[from..to]), body)
+                // the visible URL is a span too: a bare `javascript:` run is
+                // still text, and only a real destination becomes an anchor
+                let url = &text[from..to];
+                match safe_href(url) {
+                    Some(href) => format!("<a href=\"{}\">{}</a>", escape(&href), body),
+                    None => format!("<span class=\"link-off\">{body}</span>"),
+                }
             }
             MarkdownLiveKind::TaskOpen => "☐ ".to_string(),
             MarkdownLiveKind::TaskDone => "☑ ".to_string(),
@@ -518,6 +559,57 @@ fn escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// The `href` a note's link may carry into the exported page.
+///
+/// Escaping is not enough for a URL: `[x](javascript:alert(1))` is a valid
+/// attribute value, and the browser runs it. A destination is allowed only
+/// when it is one a reader can open as a page — an absolute `http:`/`https:`
+/// URL, a `mailto:` address, or a relative path or `#anchor` that stays inside
+/// the document. Everything else (`javascript:`, `data:`, `vbscript:`, a
+/// `file:` path, a scheme with no letters…) has no href at all, and the
+/// renderer prints its words as text.
+///
+/// The check is on the text the browser will see, not on a decoded form: a
+/// scheme is compared after trimming the leading whitespace and control bytes
+/// a browser ignores, and case-insensitively, the way URL parsing does.
+fn safe_href(url: &str) -> Option<String> {
+    let trimmed = url.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    if trimmed.is_empty() {
+        return None;
+    }
+    // a fragment or a relative path is the document's own business; a
+    // protocol-relative `//host` is somebody else's, but it is still a page
+    // address, not script, and it is resolved like the rest of the page
+    if trimmed.starts_with('#') || !has_scheme(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let scheme = trimmed
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| trimmed.to_string())
+}
+
+/// Whether `url` starts with an explicit `scheme:` run. Letters, digits, `+`,
+/// `-` and `.` are what RFC 3986 allows before the colon; a first colon after
+/// a `/`, `?` or `#` is path punctuation, not a scheme.
+fn has_scheme(url: &str) -> bool {
+    let Some((head, _)) = url.split_once(':') else {
+        return false;
+    };
+    !head.is_empty()
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Whether an image source is already the image itself, so writing it into
+/// `src` fetches nothing: a `data:image/...` URI in the exported page.
+fn is_data_image(src: &str) -> bool {
+    let lowered = src.trim().to_ascii_lowercase();
+    lowered.starts_with("data:image/") && lowered.contains(";base64,")
 }
 
 #[cfg(test)]
@@ -676,6 +768,117 @@ mod tests {
             html.matches("<li>").count(),
             html.matches("</li>").count(),
             "every item closes: {html}"
+        );
+    }
+
+    /// Escaping is not the link boundary: `javascript:` is a perfectly valid
+    /// attribute value, so a note carrying one used to export a live script
+    /// link. Only a destination a reader can open as a page survives.
+    #[test]
+    fn a_link_scheme_that_is_not_a_page_is_neutralized() {
+        for note in [
+            "[x](javascript:alert(1))\n",
+            "[x](JavaScript:alert(1))\n",
+            "[x](  javascript:alert(1))\n",
+            "[x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)\n",
+            "[x](vbscript:msgbox(1))\n",
+        ] {
+            let html = to_html("Hostile", note);
+            assert!(
+                !html.contains("href=\"javascript:") && !html.contains("href=\"JavaScript:"),
+                "no live script link may leave the export: {html}"
+            );
+            assert!(
+                !html.contains("href=\"data:") && !html.contains("href=\"vbscript:"),
+                "no non-page scheme may leave the export: {html}"
+            );
+            // the words stay, as text: the reader sees what the note said
+            assert!(
+                html.contains("<span class=\"link-off\">x</span>"),
+                "the neutralized link keeps its label: {html}"
+            );
+        }
+    }
+
+    /// A page address is the point of a link, so the allowed schemes and a
+    /// relative path still become real anchors.
+    #[test]
+    fn a_page_link_survives_as_an_anchor() {
+        let html = to_html(
+            "Links",
+            "[a](https://example.com/x?q=1) [b](http://example.com) [c](mailto:a@b.c) \
+             [d](notes/other.md) [e](#section)\n",
+        );
+        for href in [
+            "https://example.com/x?q=1",
+            "http://example.com",
+            "mailto:a@b.c",
+            "notes/other.md",
+            "#section",
+        ] {
+            assert!(
+                html.contains(&format!("<a href=\"{href}\">")),
+                "{href} is a page address and stays a link: {html}"
+            );
+        }
+        assert!(
+            !html.contains("class=\"link-off\""),
+            "nothing here needed neutralizing: {html}"
+        );
+    }
+
+    /// An `<img src>` is a fetch the moment the page opens, which the
+    /// self-contained contract forbids. A remote image is its alt text; a data
+    /// URI is already the image and travels.
+    #[test]
+    fn an_image_is_never_fetched_from_a_url() {
+        let remote = to_html("Remote", "![a tracker](https://example.com/pixel.png)\n");
+        assert!(
+            !remote.contains("<img"),
+            "a remote image must not be fetched by the exported page: {remote}"
+        );
+        assert!(
+            !remote.contains("src=") && !remote.contains("https://example.com/pixel.png"),
+            "no remote URL reaches the page at all: {remote}"
+        );
+        assert!(
+            remote.contains("a tracker"),
+            "the alt text is what the page shows: {remote}"
+        );
+
+        let local = to_html("Local", "![a shot](assets/paste.png)\n");
+        assert!(
+            !local.contains("<img"),
+            "a local path means nothing outside this machine: {local}"
+        );
+        assert!(local.contains("a shot"), "its alt text stands in: {local}");
+
+        let inline = to_html("Inline", "![dot](data:image/png;base64,iVBORw0KGgo=)\n");
+        assert!(
+            inline.contains("<img src=\"data:image/png;base64,iVBORw0KGgo=\""),
+            "a data URI is the image itself, so it is not a fetch: {inline}"
+        );
+        assert!(
+            inline.contains("alt=\"dot\""),
+            "the alt text travels with it: {inline}"
+        );
+    }
+
+    /// A bare URL is a `LinkUrl` span, not just a link object: the span path
+    /// writes its own anchor and needs the same boundary.
+    #[test]
+    fn a_scheme_less_destination_is_still_no_script() {
+        // `www.` is normalized to https by the parser and must stay callable
+        let html = to_html("Bare", "see www.example.com and https://example.com\n");
+        assert!(
+            html.contains("<a href=\"https://www.example.com\">"),
+            "a bare www address is a page address: {html}"
+        );
+        // a colon that is path punctuation, not a scheme
+        let path = to_html("Path", "[x](notes/a:b.md)\n");
+        assert!(
+            path.contains("<a href=\"notes/a:b.md\">"),
+            "a colon inside a relative path is not a scheme: {path}"
         );
     }
 }

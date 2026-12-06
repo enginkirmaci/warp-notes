@@ -227,17 +227,25 @@ pub struct NotesPage {
     /// `Arc` rather than `Rc` because the walk itself runs on the background
     /// executor.
     tree: Arc<Vec<Arc<notes_core::NotesTreeItem>>>,
-    /// Every note path in `tree`, flattened once when the tree is replaced.
-    /// The head's counts and the pinned rows ask this instead of re-walking
-    /// the tree per frame.
-    note_paths: Arc<Vec<PathBuf>>,
+    /// The drawn tree's note paths as a set, built with the tree and the
+    /// filtered view. The pinned rows and the filtered counts are membership
+    /// tests, and they run on every frame: asking the tree by walking it is
+    /// `O(notes)` allocations per frame, and `O(pins × notes)` while a tag
+    /// filter is on.
+    note_membership: Arc<HashSet<PathBuf>>,
+    /// How many times `note_membership` was rebuilt. This is instrumentation
+    /// for the headless probe (an integration test builds this crate without
+    /// `cfg(test)`, so a test-only field would not exist there): the probe
+    /// reads it around a repaint, which is what makes "the per-frame path
+    /// reads the cache" an assertion instead of a claim.
+    note_membership_builds: usize,
     /// How many notes each folder holds, at any depth, counted once with the
     /// tree. A folder band prints this on every frame, and the recursive
     /// count over a 2000-note folder is the length of the store.
     folder_counts: Arc<HashMap<PathBuf, usize>>,
-    /// How many notes the store's tree holds, folders excluded. `note_paths`
-    /// is every path (the pinned membership test reads it), so the head's
-    /// "N notes" cannot be its length.
+    /// How many notes the store's tree holds, folders excluded. The membership
+    /// set is the *drawn* view's paths, so the head's "N notes" cannot be its
+    /// length while a chip narrows the list.
     note_count: usize,
     /// The tags the store's notes declare, read off the background executor
     /// when the tree is replaced or the scope moves. Shared through an `Arc`
@@ -260,6 +268,14 @@ pub struct NotesPage {
     refresh_generation: u32,
     /// The tree changed: the editor's wikilinks need the new note names.
     note_names_stale: bool,
+    /// Bumped by every rename's link pass. The pass walks the whole scope on
+    /// the background executor; only the newest one may report, so a second
+    /// rename never lands the first one's count over it.
+    link_rewrite_generation: u32,
+    /// The rename whose link pass is in flight: its noun ("note"/"folder") is
+    /// what the toast is worded with when the pass lands, so the message that
+    /// reports the count is the rename's own and not a second toast.
+    rename_pending: Option<String>,
     expanded: std::collections::HashSet<PathBuf>,
     open_note: Option<PathBuf>,
     /// Per-window tabs. The active tab mirrors `open_note`, `saved_text`,
@@ -422,6 +438,11 @@ pub struct NotesPage {
     /// Bumped by every open, so a walk that lands after the card closed (or
     /// reopened) is dropped instead of filling the wrong list.
     palette_generation: u32,
+    /// How many store searches have actually reached the background walk.
+    /// A keystroke inside the debounce must not count: the generation is
+    /// re-checked after the timer, and this is the number the probe reads to
+    /// prove the walk it superseded never ran.
+    search_walks: usize,
     palette_input: Entity<InputState>,
     palette_items: Vec<PaletteItem>,
     palette_selected: usize,
@@ -704,7 +725,8 @@ impl NotesPage {
             page_focus: cx.focus_handle(),
             settings_scroll: ScrollHandle::default(),
             tree: Arc::new(Vec::new()),
-            note_paths: Arc::new(Vec::new()),
+            note_membership: Arc::new(HashSet::new()),
+            note_membership_builds: 0,
             folder_counts: Arc::new(HashMap::new()),
             note_count: 0,
             tag_scan: Arc::new(TagScan::default()),
@@ -714,6 +736,8 @@ impl NotesPage {
             tree_loaded_for: None,
             refresh_generation: 0,
             note_names_stale: true,
+            link_rewrite_generation: 0,
+            rename_pending: None,
             expanded,
             open_note: None,
             open_tabs: Vec::new(),
@@ -783,6 +807,7 @@ impl NotesPage {
             trash_empty_armed: false,
             palette_open: false,
             palette_generation: 0,
+            search_walks: 0,
             palette_input,
             palette_items: Vec::new(),
             palette_selected: 0,

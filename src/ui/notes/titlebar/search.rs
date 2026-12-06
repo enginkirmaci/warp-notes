@@ -111,11 +111,27 @@ impl NotesPage {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(180))
                 .await;
+            // the debounce is the point of this task, and a debounce that still
+            // walks is not one: the generation is checked *after* the timer and
+            // before the spawn, so a keystroke inside the 180 ms window cancels
+            // the walk it superseded instead of paying for it and then
+            // discarding the answer. This is the same shape
+            // `schedule_store_path` uses.
+            let live = this
+                .update(cx, |this: &mut NotesPage, _| {
+                    this.search_generation == generation
+                })
+                .unwrap_or(false);
+            if !live {
+                return;
+            }
+            let _ = this.update(cx, |this: &mut NotesPage, _| this.search_walks += 1);
             let report = cx
                 .background_executor()
                 .spawn(async move { notes_core::search_report(&root, &term) })
                 .await;
             let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                // the field can have moved again while the walk ran
                 if this.search_generation == generation {
                     this.search_capped = report.capped;
                     this.search_hits = report.hits;

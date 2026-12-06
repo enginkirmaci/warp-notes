@@ -195,8 +195,8 @@ pub(super) fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     fuzzy_score_spans(query, candidate).map(|(score, _)| score)
 }
 
-/// [`collect_tree_paths`], folders only, in the same depth-first order: the
-/// folder picker's rows. A drawn folder is a folder that exists, so this reads
+/// [`super::util::collect_note_paths`]'s sibling, folders only, in the same
+/// depth-first order: the folder picker's rows. A drawn folder is a folder that exists, so this reads
 /// the walk the list already paid for instead of adding a second one — and the
 /// scope root is not in `items`, so the caller pushes it first.
 pub(super) fn collect_folder_paths(

@@ -13,7 +13,6 @@ use warpui_kit_core::shell;
 
 use super::templates::TemplateMenu;
 use super::tree::ListScope;
-use super::util::LinkRewrite;
 use super::{NotesPage, NoticeKind, Section, shortcut_groups};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,11 +142,6 @@ pub(super) fn menu_button(
 /// The count's noun: "1 note", "7 notes".
 pub(super) fn note_word(count: usize) -> &'static str {
     if count == 1 { "note" } else { "notes" }
-}
-
-/// The count's noun for the rename toast: "1 link", "3 links".
-pub(super) fn link_word(count: usize) -> &'static str {
-    if count == 1 { "link" } else { "links" }
 }
 
 impl PromptKind {
@@ -286,48 +280,28 @@ impl NotesPage {
                         self.expanded.insert(parent);
                         self.remember_expanded();
                     }
+                    // one re-walk: the row has to appear under a folder that
+                    // may still be collapsed
                     self.refresh_tree(&scope, cx);
+                    self.notice(cx, NoticeKind::Info, "folder created");
                 } else {
+                    // a rename's own re-walk: `after_path_change` follows every
+                    // path it touches (tabs, pins, prefs) and then refreshes the
+                    // tree exactly once, so the rename does not pay for a second
+                    // `load_tree` on this frame
                     self.after_path_change(&prompt.target, &new_path, window, cx);
+                    // the old path is gone: the new one's kind is the entry's,
+                    // and a folder may be named `x.md`
+                    self.rename_pending =
+                        Some(if new_path.is_dir() { "folder" } else { "note" }.to_string());
+                    // The link pass runs after the path is adopted: the open
+                    // note's buffer must be written through its *new* path, or
+                    // a rename of the open note would resurrect the old file.
+                    // Its disk half walks the whole scope on the background
+                    // executor and reports the rename's toast when it lands.
+                    let _ =
+                        self.rewrite_links_in_scope(&scope, &prompt.target, &new_path, window, cx);
                 }
-                // the link pass runs after the path is adopted: the open
-                // note's buffer must be written through its *new* path, or a
-                // rename of the open note would resurrect the old file
-                let links = if prompt.kind == PromptKind::Rename {
-                    self.refresh_tree(&scope, cx);
-                    self.rewrite_links_in_scope(&scope, &prompt.target, &new_path, window, cx)
-                } else {
-                    LinkRewrite::default()
-                };
-                let open_moved = self.open_note.as_deref() == Some(new_path.as_path());
-                let toast = match prompt.kind {
-                    PromptKind::Rename => {
-                        // the old path is gone: the new one's kind is the
-                        // entry's, and a folder may be named `x.md`
-                        let noun = if new_path.is_dir() { "folder" } else { "note" };
-                        let kept = if links.skipped > 0 {
-                            format!(
-                                " · {} unsaved {} skipped",
-                                links.skipped,
-                                note_word(links.skipped)
-                            )
-                        } else {
-                            String::new()
-                        };
-                        // a panel whose open note moved (or whose links
-                        // changed under it) re-walks: it listed the old edges
-                        if links.updated > 0 || open_moved {
-                            self.refresh_backlinks(cx);
-                        }
-                        format!(
-                            "{noun} renamed · {} {} updated{kept}",
-                            links.updated,
-                            link_word(links.updated),
-                        )
-                    }
-                    PromptKind::NewFolder => "folder created".to_string(),
-                };
-                self.notice(cx, NoticeKind::Info, &toast);
             }
             Err(err) => self.notice(cx, NoticeKind::Error, &err.to_string()),
         }

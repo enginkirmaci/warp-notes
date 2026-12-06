@@ -1042,6 +1042,11 @@ fn ctrl_f_opens_find_and_selects_the_first_match(cx: &mut TestAppContext) {
 /// with the tree, and window activation walks the store on the background
 /// executor: before NT3 each of those was a full re-walk of the store on the
 /// UI thread, per frame for the counts.
+///
+/// The per-frame half is asserted against the cache's own build counter, not
+/// against the summary string: the old probe read `"3 notes · 0 pinned"`,
+/// which a full walk of a three-note tree also answers, so it passed while
+/// `pinned_rows` allocated a `PathBuf` per note on every frame.
 #[gpui::test]
 fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -1066,6 +1071,20 @@ fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppConte
     assert_eq!(
         page.read_with(cx, |page, _| page.list_summary_for_probe()),
         "3 notes · 0 pinned"
+    );
+    // the drawn tree's note set is built by the install and is the same set a
+    // walk would find; the membership tests below are lookups into it
+    let installed = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_membership_for_probe(),
+            page.drawn_note_count_by_walk_for_probe(),
+        )
+    });
+    assert_eq!(
+        installed.1.len(),
+        installed.2,
+        "the cached set is the drawn tree's own note count"
     );
 
     // Refresh returns to its frame before the store is read: the walk runs on
@@ -1097,7 +1116,7 @@ fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppConte
     );
 
     // pin the new note: the pinned rows are membership tests against the
-    // cached paths, so the pin shows up without re-walking
+    // cached set, so the pin shows up without re-walking
     click(cx, "note-item-fresh.md");
     click_str(cx, "note-actions-fresh.md");
     click(cx, "notes-menu-pin");
@@ -1109,6 +1128,96 @@ fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppConte
         "the pinned row draws from the cached paths"
     );
     assert!(bounds(cx, "notes-pinned-empty").is_none());
+
+    // The frame's membership tests — the head's counts and the pinned rows —
+    // read the set built with the tree. Repaint the list several times and
+    // check neither counter moved: a per-frame walk would move the walk count,
+    // and a probe that only asserted the summary string could not tell. The
+    // walk count is the one that matters, because the bug was an allocation
+    // per note per frame, not a rebuild of a set that did not exist.
+    let (builds_before, walks_before) = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_path_walks_for_probe(),
+        )
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    let (builds_after, walks_after) = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_path_walks_for_probe(),
+        )
+    });
+    assert_eq!(
+        builds_after, builds_before,
+        "the pinned rows and the counts did not rebuild the membership set per frame"
+    );
+    assert_eq!(
+        walks_after, walks_before,
+        "no frame flattened the tree to test a pin's membership"
+    );
+
+    // A tag filter hides every note: the membership set follows the drawn
+    // view, is rebuilt exactly once by the filter's own install, and the pin
+    // count is a lookup rather than `O(pins × notes)`.
+    page.update(cx, |page, cx| {
+        page.set_tag_filter_for_probe(Some("nothing-carries-this".into()), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let filtered = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_membership_for_probe(),
+            page.list_summary_for_probe(),
+            page.drawn_note_count_by_walk_for_probe(),
+        )
+    });
+    assert_eq!(
+        filtered.0,
+        builds_before + 1,
+        "the filter's install rebuilt the set once"
+    );
+    assert!(filtered.1.is_empty(), "no note carries that tag");
+    assert_eq!(
+        filtered.1.len(),
+        filtered.3,
+        "and the set still matches the drawn tree"
+    );
+    assert_eq!(
+        filtered.2, "0 of 4 notes · #nothing-carries-this",
+        "the head counts the filtered view"
+    );
+    let (builds_filtered, walks_filtered) = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_path_walks_for_probe(),
+        )
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    let (builds_after, walks_after) = page.read_with(cx, |page, _| {
+        (
+            page.note_membership_builds_for_probe(),
+            page.note_path_walks_for_probe(),
+        )
+    });
+    assert_eq!(
+        builds_after, builds_filtered,
+        "a filtered frame reads the set too, and does not rebuild it per pin"
+    );
+    assert_eq!(
+        walks_after, walks_filtered,
+        "a filtered frame does not walk the tree per pin"
+    );
+    page.update(cx, |page, cx| page.set_tag_filter_for_probe(None, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -2408,6 +2517,125 @@ fn trashing_a_folder_closes_the_note_inside(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The Trash takes a note's only disk copy. A buffer for a note that is *not*
+/// open — a conflict parked by an earlier note switch — has no write and no
+/// recovery file unless `trash_path` parks it, so trashing the folder it lives
+/// in used to destroy the text outright. The scenario is the exact window the
+/// bug was reported in: edit A, let A conflict, switch to B, trash A's folder.
+#[gpui::test]
+fn trashing_a_folder_parks_the_conflicted_buffer_of_a_note_inside_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-trash-scope");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let alpha = home.join("notes/projects/alpha");
+    // the buffer's note lives in a folder of its own, so the exact report is
+    // reproduced: the conflicted note is not open, and the Trash takes the
+    // folder that holds its only disk copy
+    let drafts = alpha.join("drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    let parked = drafts.join("parked.md");
+    let other = alpha.join("other.md");
+    std::fs::write(drafts.join("inside.md"), "inside\n").unwrap();
+    std::fs::write(&parked, "# Parked\n").unwrap();
+    std::fs::write(&other, "# Other\n").unwrap();
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(parked.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    // the recovery folder is this scenario's own: the park must land under the
+    // swapped HOME, never the developer's ~/.warp/notes/recovery
+    assert!(
+        recovery_dir(&home).starts_with(&home),
+        "the scenario owns its recovery folder: {}",
+        recovery_dir(&home).display()
+    );
+
+    // edit A, then let an outside writer claim it: the buffer is parked, not
+    // autosaved
+    let live = bounds(cx, "notes-live").expect("the live editor renders");
+    cx.simulate_click(
+        Point::new(
+            live.origin.x + live.size.width / 2.,
+            live.origin.y + live.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_input("only copy of this text");
+    cx.run_until_parked();
+    std::fs::write(&parked, "# Parked\n\nan outside edit\n").unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-conflict").is_some(),
+        "A's buffer conflicted with the outside edit"
+    );
+    page.read_with(cx, |page, _| {
+        assert!(
+            page.parked_buffers_for_probe().contains(&parked),
+            "the conflicted buffer is parked for A"
+        );
+    });
+
+    // switch to B: A is no longer the open note, so the only copy of its text
+    // is the `dirty` entry
+    click(cx, "note-item-other.md");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.open_note_path(), Some(other.clone()));
+        assert!(
+            page.parked_buffers_for_probe().contains(&parked),
+            "A stays parked while B is open"
+        );
+    });
+
+    // trash the folder A lives in: the disk copy goes with it, so nothing but
+    // a recovery file can carry the buffer out
+    click_str(cx, "note-actions-drafts");
+    click(cx, "notes-menu-trash");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(!drafts.exists(), "the folder went to the Trash");
+    page.read_with(cx, |page, _| {
+        assert!(
+            !page.parked_buffers_for_probe().contains(&parked),
+            "A's buffer is no longer waiting in memory"
+        );
+    });
+
+    let folder = recovery_dir(&home);
+    let copies: Vec<String> = std::fs::read_dir(&folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        copies
+            .iter()
+            .any(|body| body.contains("only copy of this text")),
+        "A's text reached a recovery copy before the folder left the store: {copies:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn keyboard_tree_moves_and_opens(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -3479,6 +3707,83 @@ fn search_scope_chip_narrows_to_the_pinned_repo(cx: &mut TestAppContext) {
         cx.read_entity(&_page, |page, app| page.search_hit_count(app)),
         0,
         "the pinned repo has no beta note"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The search debounce actually debounces: a keystroke inside its 180 ms
+/// window cancels the walk it superseded. `search_generation` used to be
+/// checked only *after* the walk, so every keystroke ran a full store scan
+/// (two of them, before the report became one walk) and threw the answer
+/// away.
+///
+/// The probe counts the walks that actually reached the background executor,
+/// not the hits: a superseded job that still walked would show as a second
+/// walk, whether or not its answer was later overwritten.
+#[gpui::test]
+fn a_keystroke_inside_the_debounce_cancels_the_walk(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-debounce");
+    let alpha = home.join("notes/projects/alpha");
+    for index in 0..300 {
+        std::fs::write(
+            alpha.join(format!("seed-{index:03}.md")),
+            format!("needle number {index}\n"),
+        )
+        .unwrap();
+    }
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let walks =
+        |cx: &mut VisualTestContext| cx.read_entity(&page, |page, _| page.search_walks_for_probe());
+    assert_eq!(walks(cx), 0, "no search has reached the walk yet");
+
+    // the first term's timer starts, and stops 60 ms in: short of its 180 ms,
+    // so the walk has not begun
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.run_debounced_search_for_probe("needle".into(), cx)
+        })
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(60));
+    cx.run_until_parked();
+    assert_eq!(walks(cx), 0, "the debounce has not elapsed yet");
+
+    // the second term supersedes the first inside that window, then the clock
+    // runs past both timers: the first job must return without walking
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.run_debounced_search_for_probe("number 7".into(), cx)
+        })
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        walks(cx),
+        1,
+        "only the live term walked; the superseded keystroke cost no store scan"
+    );
+    let hits = cx.read_entity(&page, |page, app| page.search_hit_count(app));
+    assert!(
+        hits > 0 && hits < 300,
+        "the live term's hits landed, not the superseded whole-store answer: {hits}"
     );
 
     let _ = std::fs::remove_dir_all(&home);
@@ -6466,14 +6771,21 @@ fn rename_rewrites_the_wikilinks_that_named_it(cx: &mut TestAppContext) {
     set_prompt(cx, &page, "gamma");
     click(cx, "notes-prompt-confirm");
 
+    assert!(
+        alpha.join("gamma.md").exists() && !alpha.join("alpha.md").exists(),
+        "the rename itself landed"
+    );
+    // the confirmed rename's own frame has already drained the background
+    // jobs the click helper parks on; the tree follows the new name
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-item-gamma.md").is_some(),
+        "the tree follows the rename"
+    );
     let beta = std::fs::read_to_string(alpha.join("beta.md")).unwrap();
     assert_eq!(
         beta, "See [[gamma]] and [[gamma|the first]] and [[gamma#Notes]].\n",
         "the target moved, the alias and the heading stayed"
-    );
-    assert!(
-        alpha.join("gamma.md").exists() && !alpha.join("alpha.md").exists(),
-        "the rename itself landed"
     );
     assert_eq!(
         std::fs::read_to_string(alpha.join("gamma.md")).unwrap(),
@@ -6483,7 +6795,7 @@ fn rename_rewrites_the_wikilinks_that_named_it(cx: &mut TestAppContext) {
     assert_eq!(
         page.read_with(cx, |page, _| page.notice_text_for_probe()),
         Some("note renamed · 3 links updated".to_string()),
-        "the toast counts what it moved"
+        "the toast counts what it moved, once the pass lands"
     );
     page.read_with(cx, |page, _| {
         assert_eq!(

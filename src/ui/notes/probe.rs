@@ -72,6 +72,20 @@ impl NotesPage {
         self.search.read(cx).focus_handle(cx)
     }
 
+    /// Kicks the page's real (debounced) search — for the probe that proves a
+    /// keystroke inside the 180 ms window cancels the walk it superseded.
+    #[doc(hidden)]
+    pub fn run_debounced_search_for_probe(&mut self, term: String, cx: &mut Context<Self>) {
+        self.run_search(term, cx);
+    }
+
+    /// How many searches reached the background walk — for the debounce
+    /// probe, which proves a superseded keystroke never walks the store.
+    #[doc(hidden)]
+    pub fn search_walks_for_probe(&self) -> usize {
+        self.search_walks
+    }
+
     /// Runs the page's search synchronously — for headless probes, which
     /// cannot wait out the field's 180 ms debounce on a real timer.
     #[doc(hidden)]
@@ -148,6 +162,20 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn open_note_path(&self) -> Option<PathBuf> {
         self.open_note.clone()
+    }
+
+    /// The buffers parked in this window (the `dirty` map's paths) — for the
+    /// Trash probe, which proves a conflicted buffer was handed to a recovery
+    /// copy before its note left the store.
+    #[doc(hidden)]
+    pub fn parked_buffers_for_probe(&self) -> Vec<PathBuf> {
+        self.dirty.keys().cloned().collect()
+    }
+
+    /// The paths this window has recorded as conflicted — for the same probe.
+    #[doc(hidden)]
+    pub fn conflicts_for_probe(&self) -> Vec<PathBuf> {
+        self.conflicts.iter().cloned().collect()
     }
 
     /// The tree's focus handle — for headless keyboard probes.
@@ -297,11 +325,47 @@ impl NotesPage {
         Arc::as_ptr(&self.tree) as usize
     }
 
-    /// The note paths cached with the tree — the counts probe reads them to
-    /// prove a refresh did not walk the store inside its own frame.
+    /// Every note path the installed tree holds, folders excluded — the
+    /// counts probe reads them to prove a refresh did not walk the store
+    /// inside its own frame. Sorted, so it is a stable comparison and a stable
+    /// answer for the callers that only need "is this note in the tree".
     #[doc(hidden)]
     pub fn note_paths_for_probe(&self) -> Vec<PathBuf> {
-        self.note_paths.as_ref().clone()
+        let mut paths: Vec<PathBuf> = self.note_membership.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
+    /// The drawn tree's note-path set, as the per-frame membership tests read
+    /// it — for the probe that proves those tests do not rebuild it.
+    #[doc(hidden)]
+    pub fn note_membership_for_probe(&self) -> std::collections::HashSet<PathBuf> {
+        self.note_membership.as_ref().clone()
+    }
+
+    /// How many times the drawn tree's membership set has been built. The
+    /// probe reads it around a repaint: a frame that re-walks the tree to test
+    /// membership moves this, a frame that reads the cache does not.
+    #[doc(hidden)]
+    pub fn note_membership_builds_for_probe(&self) -> usize {
+        self.note_membership_builds
+    }
+
+    /// What the drawn tree holds, counted by walking it: the probe's own
+    /// second opinion, so a cache that is merely *used* is also *right*.
+    #[doc(hidden)]
+    pub fn drawn_note_count_by_walk_for_probe(&self) -> usize {
+        let mut paths = Vec::new();
+        collect_note_paths(&self.drawn_tree(), &mut paths);
+        paths.len()
+    }
+
+    /// How many note-path walks this thread has run. The probe subtracts two
+    /// readings around a repaint: the head's counts and the pinned rows must
+    /// not flatten the tree for a membership test.
+    #[doc(hidden)]
+    pub fn note_path_walks_for_probe(&self) -> usize {
+        super::util::note_path_walks()
     }
 
     /// The pinned list's scroll offset — for the scroll-into-view probe.

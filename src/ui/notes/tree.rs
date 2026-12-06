@@ -18,7 +18,7 @@ use super::dialogs::{PromptKind, note_word};
 use super::probe::find_tree_item;
 use super::templates::CreateMenu;
 use super::titlebar::CAPPED_TAGS_LINE;
-use super::util::{age_label, collect_note_paths, store_relative};
+use super::util::{age_label, store_relative};
 use super::{NotesPage, NoticeKind};
 
 /// What the list pane shows: the whole tree, or just the pinned notes. Per
@@ -882,19 +882,17 @@ impl NotesPage {
     /// How many notes the drawn tree holds, and how many are pins inside it.
     /// Both counts are read off the same filtered view, so the head and the
     /// rows cannot disagree.
+    ///
+    /// The "notes shown" count is the cached membership set's length — the
+    /// filtered tree's own note count, built when the view was installed —
+    /// and the pin count is a lookup per pin, not a walk of the tree. The head
+    /// draws this on every frame.
     pub(super) fn filtered_counts(&self) -> (usize, usize) {
+        let pins = self.pinned_rows().len();
         if self.tag_filter.is_none() {
-            return (self.note_count, self.pinned_rows().len());
+            return (self.note_count, pins);
         }
-        let tree = self.drawn_tree();
-        let mut paths = Vec::new();
-        collect_note_paths(&tree, &mut paths);
-        let pins = self
-            .pinned_paths()
-            .into_iter()
-            .filter(|path| paths.contains(path))
-            .count();
-        (paths.len(), pins)
+        (self.note_membership.len(), pins)
     }
 
     /// The pinned notes in the current tree scope, in pin order.
@@ -912,20 +910,18 @@ impl NotesPage {
     /// The pinned scope's rows: the pins that actually draw, in pin order.
     /// A pin whose note left the tree — or that the tag filter hides — has no
     /// row, so it must not be a cursor stop either: the index the cursor keeps
-    /// is an index into this. The membership test reads the note paths cached
-    /// with the tree, not a walk of it: the list head calls this on every
-    /// frame.
+    /// is an index into this. The membership test is a set lookup against the
+    /// paths cached with the tree, not a walk of it: the list head calls this
+    /// on every frame, and under a chip it would otherwise be `O(pins ×
+    /// notes)`.
     ///
     /// The pinned list is a flat list in pin order and is never re-sorted by
     /// the tree's own order: a pin is a deliberate choice, and "newest first"
     /// would shuffle a hand-made list under the user.
     pub(super) fn pinned_rows(&self) -> Vec<PathBuf> {
-        let shown = self.drawn_tree();
-        let mut paths = Vec::new();
-        collect_note_paths(&shown, &mut paths);
         self.pinned_paths()
             .into_iter()
-            .filter(|path| paths.contains(path))
+            .filter(|path| self.note_membership.contains(path))
             .collect()
     }
 

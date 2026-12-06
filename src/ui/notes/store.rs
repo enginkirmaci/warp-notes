@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::probe::find_tree_item;
-use super::util::{collect_folder_counts, collect_tree_paths, poll_wanted, same_tree};
+use super::util::{collect_folder_counts, collect_note_paths, poll_wanted, same_tree};
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
 impl NotesPage {
@@ -89,12 +89,9 @@ impl NotesPage {
         tree: Vec<Arc<notes_core::NotesTreeItem>>,
         cx: &mut Context<Self>,
     ) {
-        let mut paths = Vec::new();
-        collect_tree_paths(&tree, &mut paths);
         let mut folder_counts = HashMap::new();
         let note_count = collect_folder_counts(&tree, &mut folder_counts);
         self.tree = Arc::new(tree);
-        self.note_paths = Arc::new(paths);
         self.folder_counts = Arc::new(folder_counts);
         self.note_count = note_count;
         self.tree_loaded_for = Some(root);
@@ -123,6 +120,7 @@ impl NotesPage {
     pub(super) fn rebuild_filtered_tree(&mut self) {
         let Some(tag) = self.tag_filter.clone() else {
             self.filtered_tree = self.tree.clone();
+            self.rebuild_membership();
             return;
         };
         let scan = &self.tag_scan;
@@ -152,6 +150,20 @@ impl NotesPage {
             kept
         }
         self.filtered_tree = Arc::new(prune(scan, &self.tree, &tag));
+        self.rebuild_membership();
+    }
+
+    /// Rebuilds the drawn tree's note-path set — the one place the membership
+    /// test reads. Called from every install and every filter change, never
+    /// from the frame: `pinned_rows` and `filtered_counts` are membership
+    /// tests and they run per frame.
+    fn rebuild_membership(&mut self) {
+        let mut paths = Vec::new();
+        collect_note_paths(&self.filtered_tree, &mut paths);
+        let mut membership = std::collections::HashSet::with_capacity(paths.len());
+        membership.extend(paths);
+        self.note_membership = Arc::new(membership);
+        self.note_membership_builds += 1;
     }
 
     /// The drawn tree, already filtered — a refcount bump per frame.
@@ -189,12 +201,9 @@ impl NotesPage {
         // `adopt_tree` would re-walk the tags as well; a re-sort moved no
         // file, so the scan in hand is still right
         let root = self.tree_loaded_for.clone();
-        let mut paths = Vec::new();
-        collect_tree_paths(&sorted, &mut paths);
         let mut folder_counts = HashMap::new();
         let note_count = collect_folder_counts(&sorted, &mut folder_counts);
         self.tree = Arc::new(sorted);
-        self.note_paths = Arc::new(paths);
         self.folder_counts = Arc::new(folder_counts);
         self.note_count = note_count;
         self.tree_loaded_for = root;
@@ -205,7 +214,6 @@ impl NotesPage {
 
     pub(super) fn adopt_tree_empty(&mut self, cx: &mut Context<Self>) {
         self.tree = Arc::new(Vec::new());
-        self.note_paths = Arc::new(Vec::new());
         self.folder_counts = Arc::new(HashMap::new());
         self.note_count = 0;
         self.tree_loaded_for = None;
@@ -214,9 +222,65 @@ impl NotesPage {
         self.refresh_tags(cx);
     }
 
-    /// Reloads the tree after a create or delete, whatever the scope.
+    /// Reloads the tree after a create, a delete or a move, whatever the
+    /// scope.
+    ///
+    /// The walk runs on the background executor, like every other whole-store
+    /// walk in this app: `refresh_tree` used to pay a `load_tree` inside the
+    /// caller's frame — a dialog's callback, a drop, a delete — so a large
+    /// store hitched on the keystroke that confirmed the action. It shares
+    /// `refresh_generation` with the disk poll, so whichever walk started last
+    /// is the one installed: a slow earlier walk cannot land over a newer tree.
+    ///
+    /// The call still returns immediately, and the tree it installs is the
+    /// tree it installed *when the walk ran*: a caller that mutates the store
+    /// and then calls this sees the mutation one frame later, which is the
+    /// same contract the poll and the titlebar refresh have.
     pub(super) fn refresh_tree(&mut self, root: &Path, cx: &mut Context<Self>) {
-        self.adopt_tree(root.to_path_buf(), notes_core::load_tree(root), cx);
+        self.walk_tree(root.to_path_buf(), None, cx);
+    }
+
+    /// The one background tree walk: a create/delete/move's reload, and the
+    /// poll's quiet reconcile, both land through here. `same_tree` is the
+    /// quiet path's gate — an unchanged store installs nothing and repaints
+    /// nothing — and `refresh_generation` is the shared "newest walk wins"
+    /// guard, so a slow walk started earlier cannot install over a newer one.
+    fn walk_tree(
+        &mut self,
+        root: PathBuf,
+        quiet: Option<Arc<Vec<Arc<notes_core::NotesTreeItem>>>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_generation += 1;
+        let generation = self.refresh_generation;
+        self.note_names_stale = true;
+        let walk_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let tree = cx
+                .background_executor()
+                .spawn(async move { notes_core::load_tree(&walk_root) })
+                .await;
+            let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                if this.refresh_generation != generation {
+                    return;
+                }
+                // the scope can have moved while the walk ran; a tree walked
+                // for another root is not installed
+                if this.notes_root().as_ref() != Some(&root) {
+                    return;
+                }
+                // a quiet poll installs only a tree that actually moved: the
+                // walked names, folders and stamps are what the rows draw, so
+                // an unchanged store must not repaint
+                if quiet.is_some_and(|before| same_tree(&before, &tree)) {
+                    return;
+                }
+                this.adopt_tree(root, tree, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Rebuilds the tag scan off the render path: the chips need every note's
@@ -341,30 +405,10 @@ impl NotesPage {
         let Some(root) = self.notes_root() else {
             return;
         };
-        self.refresh_generation += 1;
-        let generation = self.refresh_generation;
-        let walk_root = root.clone();
-        cx.spawn(async move |this, cx| {
-            let tree = cx
-                .background_executor()
-                .spawn(async move { notes_core::load_tree(&walk_root) })
-                .await;
-            let _ = this.update(cx, |this: &mut NotesPage, cx| {
-                if this.refresh_generation == generation {
-                    // the scope can have moved while the walk ran; a tree
-                    // walked for another root is not installed
-                    let scoped = this.notes_root().as_ref() == Some(&root);
-                    // a quiet poll installs only a tree that actually moved:
-                    // the walked names, folders and stamps are what the rows
-                    // draw, so an unchanged store must not repaint
-                    if scoped && (!quiet || !same_tree(&this.tree, &tree)) {
-                        this.adopt_tree(root, tree, cx);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+        // the poll rides the same background walk as a create's reload; a
+        // quiet one installs only a tree that actually moved
+        let before = quiet.then(|| self.tree.clone());
+        self.walk_tree(root, before, cx);
 
         let Some(path) = self.open_note.clone() else {
             if !quiet {
@@ -395,10 +439,14 @@ impl NotesPage {
             }
             (Some(meta), saved) if Some(meta) != saved => {
                 if clean {
-                    match notes_core::read_note(&path) {
-                        Ok(text) => {
+                    // the stat above said the file moved; the reload reads the
+                    // text and its own metadata in one pair (stat first), so
+                    // the new baseline describes the bytes it installed rather
+                    // than whatever the file looked like a syscall earlier
+                    match notes_core::read_with_meta(&path) {
+                        Ok((text, fresh)) => {
                             self.saved_text = text.clone();
-                            self.saved_meta = Some(meta);
+                            self.saved_meta = Some(fresh);
                             self.dirty.remove(&path);
                             self.conflicts.remove(&path);
                             self.conflict = false;

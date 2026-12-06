@@ -41,6 +41,35 @@ impl NotesPage {
         self.sync_active_tab();
     }
 
+    /// Drops every buffer under `path` (the entry itself included), after
+    /// writing each one's text to a recovery copy. Used when the entry is
+    /// about to leave the store — the Trash moves it, and whatever is in
+    /// `dirty` is then the only copy of that text.
+    ///
+    /// The open note is handled by the caller (it is written, or parked as a
+    /// conflict, before the Trash); a buffer that is still in `dirty` is a
+    /// parked one, and parking it is the only honest answer: the note it
+    /// belonged to is leaving the store, so a write would recreate a file the
+    /// user just deleted. No buffer may leave `dirty` without a recovery copy
+    /// on disk — that is the whole reason this is one function rather than a
+    /// `retain` at the call site.
+    pub(super) fn park_scope(&mut self, path: &Path) {
+        let scoped: Vec<(PathBuf, String)> = self
+            .dirty
+            .iter()
+            .filter(|(entry, _)| *entry == path || entry.starts_with(path))
+            .map(|(entry, text)| (entry.clone(), text.clone()))
+            .collect();
+        for (entry, text) in scoped {
+            Self::park_recovery(&entry, &text);
+            self.dirty.remove(&entry);
+            self.conflicts.remove(&entry);
+            if self.open_note.as_ref() == Some(&entry) {
+                self.conflict = false;
+            }
+        }
+    }
+
     /// Adopts a successful write as the new baseline.
     pub(super) fn adopt_saved(&mut self, path: &Path, text: String) {
         self.saved_text = text;
@@ -83,10 +112,13 @@ impl NotesPage {
         let Some(path) = self.open_note.clone() else {
             return;
         };
-        match notes_core::read_note(&path) {
-            Ok(text) => {
+        // the reload is one pair, stat first: the baseline it adopts must
+        // describe the text it installs, or the next autosave would see a
+        // match on a file that moved after this read
+        match notes_core::read_with_meta(&path) {
+            Ok((text, meta)) => {
                 self.saved_text = text.clone();
-                self.saved_meta = notes_core::note_meta(&path);
+                self.saved_meta = Some(meta);
                 self.dirty.remove(&path);
                 self.conflicts.remove(&path);
                 self.conflict = false;

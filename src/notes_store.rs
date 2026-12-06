@@ -47,9 +47,7 @@ pub const SEARCH_FILE_CAP: usize = 2000;
 pub const SEARCH_CONTENT_CAP_BYTES: u64 = 2 * 1024 * 1024;
 
 // the shared read/search layer, kept reachable under this module's names
-pub use warpui_kit_platform::notes::{
-    NotesSearchHit, repo_notes_root, sanitize_entry_name, search_capped,
-};
+pub use warpui_kit_platform::notes::{NotesSearchHit, repo_notes_root, sanitize_entry_name};
 
 /// One entry of the notes tree. Children are `Arc`s: the UI flattens the
 /// visible rows on every render, and a collapsed 2000-note store must copy
@@ -203,6 +201,33 @@ fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
 
 pub fn read_note(path: &Path) -> anyhow::Result<String> {
     Ok(std::fs::read_to_string(path)?)
+}
+
+/// A note's text and the on-disk identity of exactly that text.
+///
+/// `stat` runs *before* the read, on the same open handle the text comes from,
+/// so the metadata describes the bytes the caller holds. Reading first and
+/// stat-ing afterwards is the inversion that lets the next autosave overwrite
+/// an external edit: the file changes between the two calls, the metadata
+/// names the newer file while the text is the older one, and `write_checked`
+/// sees a matching baseline and writes over the edit.
+///
+/// The handle is opened once, so a file replaced between two syscalls cannot
+/// give the text and the metadata two different files (on Unix the open file
+/// description survives a rename over the path).
+pub fn read_with_meta(path: &Path) -> anyhow::Result<(String, FileMeta)> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok((
+        text,
+        FileMeta {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        },
+    ))
 }
 
 /// The on-disk identity of a note at the last read or write: enough to tell
@@ -455,8 +480,10 @@ pub fn duplicate_note(scope_root: &Path, source: &Path) -> anyhow::Result<PathBu
     anyhow::bail!("no unique copy name was found")
 }
 
+/// A search's hits. The report is the only walker: a bare hit list is its
+/// `.hits`, so the two entry points cannot drift into two scanners.
 pub fn search(repo_notes_root: &Path, term: &str) -> Vec<NotesSearchHit> {
-    search_capped(repo_notes_root, term, SEARCH_FILE_CAP)
+    search_report(repo_notes_root, term).hits
 }
 
 /// A search's hits and whether a cap cut the answer short: the results head
@@ -468,66 +495,146 @@ pub struct SearchReport {
     pub capped: bool,
 }
 
-/// [`search`] with the caps' verdict. The hits are the kit's own search; the
-/// verdict is a metadata-only re-walk that mirrors its budget — `read_dir`
-/// and `stat`, never a file read — so the two cannot disagree about what was
-/// scanned.
+/// [`search`] with the caps' verdict, from **one** store walk — and the only
+/// walker either entry point uses.
+///
+/// The walk this replaces ran twice: once inside the kit's search (which reads
+/// files) and once more, metadata-only, to decide whether a cap hid anything.
+/// On the store the search is for — thousands of notes — that was two full
+/// `read_dir` trees per keystroke, and the second one existed only to repeat a
+/// budget the first had already spent. Here the walk collects the note files
+/// under the search's own caps, and the content scan runs over that list, so
+/// the hits and the verdict are two readings of one traversal and cannot
+/// disagree about what was scanned.
+///
+/// The caps are the kit's, byte for byte: the 2000-file budget counts scanned
+/// notes and stops the walk the moment it *has* them, and a note over
+/// [`SEARCH_CONTENT_CAP_BYTES`] whose name does not match is never read and
+/// marks the answer capped.
 pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
-    let hits = search(repo_notes_root, term);
-    let mut capped = false;
-    if repo_notes_root.is_dir() && !term.trim().is_empty() {
-        let term = term.trim().to_lowercase();
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(repo_notes_root.to_path_buf());
-        let mut visited = 0usize;
-        // the budget is counted the way the kit counts it: the walk stops as
-        // soon as it *has* `SEARCH_FILE_CAP` notes, so a store holding notes
-        // past that budget is capped whether or not a further one was ever
-        // visited. Asking the queue instead (keeping on while notes remain
-        // unread) missed exactly the store that was one file over: the kit
-        // read 2000 of 2001, and the head said the answer was whole.
-        'walk: while let Some(current) = queue.pop_front() {
+    let mut report = SearchReport::default();
+    if !repo_notes_root.is_dir() || term.trim().is_empty() {
+        return report;
+    }
+    let term = term.trim();
+    let lowered_term = term.to_lowercase();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(repo_notes_root.to_path_buf());
+    let mut visited = 0usize;
+    // the budget is counted the way the kit counts it: the walk stops as soon
+    // as it *has* `SEARCH_FILE_CAP` notes, so a store holding notes past that
+    // budget is capped whether or not a further one was ever visited. Asking
+    // the queue instead (keeping on while notes remain unread) missed exactly
+    // the store that was one file over: 2000 of 2001 were read, and the head
+    // said the answer was whole.
+    'walk: while let Some(current) = queue.pop_front() {
+        if visited >= SEARCH_FILE_CAP {
+            report.capped = true;
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             if visited >= SEARCH_FILE_CAP {
-                capped = true;
-                break;
+                report.capped = true;
+                break 'walk;
             }
-            let Ok(entries) = std::fs::read_dir(&current) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if visited >= SEARCH_FILE_CAP {
-                    capped = true;
-                    break 'walk;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => {
-                        // every walker skips dot directories; the store's own
-                        // hidden folder carries the Trash, not notes
-                        if !name.starts_with('.') {
-                            queue.push_back(entry.path());
-                        }
+            let name = entry.file_name().to_string_lossy().to_string();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    // every walker skips dot directories; the store's own
+                    // hidden folder carries the Trash, not notes
+                    if !name.starts_with('.') {
+                        queue.push_back(entry.path());
                     }
-                    Ok(_) if name.to_lowercase().ends_with(".md") => {
-                        visited += 1;
-                        // the kit reads a note's content only when its name
-                        // does not already match, and skips it when it is over
-                        // the cap; a name match is still reported
-                        let name_matches = name.to_lowercase().contains(&term);
-                        if !name_matches
-                            && entry
-                                .metadata()
-                                .is_ok_and(|meta| meta.len() > SEARCH_CONTENT_CAP_BYTES)
-                        {
-                            capped = true;
-                        }
-                    }
-                    _ => {}
                 }
+                Ok(_) if name.to_lowercase().ends_with(".md") => {
+                    visited += 1;
+                    let path = entry.path();
+                    // the kit's order: a name match is a hit on its own, and
+                    // only a note that must be read for its body can be a
+                    // content-cap casualty
+                    let name_match = name.to_lowercase().contains(&lowered_term);
+                    if name_match {
+                        report.hits.push(NotesSearchHit {
+                            title: name
+                                .trim_end_matches(".md")
+                                .trim_end_matches(".MD")
+                                .to_string(),
+                            excerpt: String::new(),
+                            relative: path
+                                .strip_prefix(repo_notes_root)
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            path,
+                        });
+                        continue;
+                    }
+                    if entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() > SEARCH_CONTENT_CAP_BYTES)
+                    {
+                        report.capped = true;
+                        continue;
+                    }
+                    if let Some(excerpt) = read_excerpt_for(&path, term) {
+                        report.hits.push(NotesSearchHit {
+                            title: name
+                                .trim_end_matches(".md")
+                                .trim_end_matches(".MD")
+                                .to_string(),
+                            relative: path
+                                .strip_prefix(repo_notes_root)
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                            excerpt,
+                            path,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
-    SearchReport { hits, capped }
+    report
+}
+
+/// The kit's excerpt rule, over a file the caller has already budgeted: the
+/// first line carrying `term`, case-insensitive, clipped around the match and
+/// on the original line's character boundaries. `None` when the note's body
+/// does not carry the term.
+fn read_excerpt_for(path: &Path, term: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let lowered_term = term.to_lowercase();
+    for raw_line in content.lines() {
+        let line: String = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(index) = line.to_lowercase().find(&lowered_term) else {
+            continue;
+        };
+        // the offset was found in the lowercased copy, whose byte length can
+        // differ (İ U+0130 lowercases to 3 bytes) and even exceed the original
+        // line — clamp it, then walk back onto the original line's char
+        // boundaries before slicing
+        let mut start = index.saturating_sub(40).min(line.len());
+        while start > 0 && !line.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = (start + 160).min(line.len());
+        while end < line.len() && !line.is_char_boundary(end) {
+            end += 1;
+        }
+        let mut excerpt = String::new();
+        if start > 0 {
+            excerpt.push('…');
+        }
+        excerpt.push_str(&line[start..end]);
+        if end < line.len() {
+            excerpt.push('…');
+        }
+        return Some(excerpt);
+    }
+    None
 }
 
 /// canonicalize() fails for the not-yet-created parent chains create_note /
@@ -611,6 +718,40 @@ mod tests {
         );
         // no baseline (metadata unreadable) leaves the old write-through
         assert_eq!(save_decision(true, Some(before), None), SaveDecision::Write);
+    }
+
+    /// The baseline read and the stat are one pair, stat first: the metadata
+    /// must describe the text the buffer was seeded from. A read-then-stat pair
+    /// hands `write_checked` a baseline of the *newer* file while the buffer
+    /// holds the older text, which is exactly how the first autosave
+    /// overwrites an external edit.
+    #[test]
+    fn the_baseline_pairs_the_text_with_its_own_metadata() {
+        let root = scratch("warp-notes-read-meta");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "first text\n").unwrap();
+
+        let (text, meta) = read_with_meta(&note).unwrap();
+        assert_eq!(text, "first text\n");
+        assert_eq!(
+            meta,
+            note_meta(&note).unwrap(),
+            "the returned meta is the file's own"
+        );
+        assert_eq!(meta.len, text.len() as u64);
+
+        // the external edit lands after the read: the baseline the caller now
+        // holds no longer matches the disk, so `write_checked`'s decision is a
+        // conflict rather than a write
+        std::fs::write(&note, "second text, longer\n").unwrap();
+        assert_eq!(
+            save_decision(true, note_meta(&note), Some(meta)),
+            SaveDecision::ChangedOnDisk,
+            "a buffer seeded before the edit cannot be saved over it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The sort is a total order over a tree already in hand: folders lead in

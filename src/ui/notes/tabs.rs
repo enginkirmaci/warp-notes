@@ -90,8 +90,11 @@ impl NotesPage {
             return;
         }
         self.save_for_navigation(cx);
-        let baseline = match notes_core::read_note(&path) {
-            Ok(text) => text,
+        // the text and the metadata come from one pair, stat before read: the
+        // baseline has to describe the bytes the buffer was seeded from, or the
+        // first autosave sees a matching stamp on a file that moved under it
+        let (baseline, meta) = match notes_core::read_with_meta(&path) {
+            Ok(pair) => pair,
             Err(err) => {
                 self.notice(
                     cx,
@@ -106,12 +109,11 @@ impl NotesPage {
             .get(&path)
             .cloned()
             .unwrap_or_else(|| baseline.clone());
-        let meta = notes_core::note_meta(&path);
         let conflict = self.conflicts.contains(&path);
         let tab = OpenTab {
             path: path.clone(),
             saved_text: baseline.clone(),
-            saved_meta: meta,
+            saved_meta: Some(meta),
             conflict,
             preview: mode == OpenMode::Preview,
             // a fresh tab starts where `set_value` parks it
@@ -156,7 +158,7 @@ impl NotesPage {
                 }
             }
         }
-        self.remember_open_state(path, baseline, content, meta, conflict, window, cx);
+        self.remember_open_state(path, baseline, content, Some(meta), conflict, window, cx);
         if record_history {
             self.push_history(self.open_note.clone().unwrap_or_default());
         }
@@ -317,7 +319,6 @@ impl NotesPage {
         let Some(tab) = self.open_tabs.get(self.active_tab).cloned() else {
             return;
         };
-        let disk = notes_core::note_meta(&tab.path);
         let mut baseline = tab.saved_text.clone();
         let mut meta = tab.saved_meta;
         let mut conflict = tab.conflict;
@@ -327,14 +328,18 @@ impl NotesPage {
             .cloned()
             .unwrap_or_else(|| baseline.clone());
         // A clean inactive tab follows an external edit when it comes back.
-        if !self.dirty.contains_key(&tab.path)
-            && disk != meta
-            && let Ok(text) = notes_core::read_note(&tab.path)
-        {
-            baseline = text.clone();
-            meta = disk;
-            conflict = false;
-            content = text;
+        // The stat runs first and the text after it, from one read: taking the
+        // stat from one call and the text from another let a file that changed
+        // between them pair an old buffer with a new baseline.
+        if !self.dirty.contains_key(&tab.path) && notes_core::note_meta(&tab.path) != meta {
+            // the whole pair, from the one read: a stat from here and a text
+            // from there can disagree about which file they described
+            if let Ok((text, fresh)) = notes_core::read_with_meta(&tab.path) {
+                baseline = text.clone();
+                meta = Some(fresh);
+                conflict = false;
+                content = text;
+            }
         }
         self.remember_open_state(tab.path, baseline, content, meta, conflict, window, cx);
         // `remember_open_state` replaced the document, which parked the caret

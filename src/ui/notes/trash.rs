@@ -63,9 +63,17 @@ impl NotesPage {
                 }
             }
         }
-
         match crate::trash::trash_entry(&self.store_root, &path) {
             Ok(entry) => {
+                // A buffer that is not the open one has no other way out:
+                // `dirty` holds notes parked by a conflict or a failed save,
+                // the Trash just took their only disk copy, and no recovery
+                // file exists for them yet. `park_scope` writes every one of
+                // them and only then drops them, so no buffer can leave
+                // `dirty` without a copy on disk. It sits before the retains
+                // below — and on the success path only, so a Trash that
+                // failed still leaves the editor exactly where it was.
+                self.park_scope(&path);
                 let removed_active = affected
                     || self
                         .open_tabs
@@ -77,8 +85,6 @@ impl NotesPage {
                     .count();
                 self.open_tabs
                     .retain(|tab| tab.path != path && !tab.path.starts_with(&path));
-                self.dirty
-                    .retain(|entry, _| entry != &path && !entry.starts_with(&path));
                 self.conflicts
                     .retain(|entry| entry != &path && !entry.starts_with(&path));
                 if removed_active {
