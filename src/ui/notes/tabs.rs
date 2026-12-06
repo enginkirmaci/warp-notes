@@ -540,17 +540,14 @@ impl NotesPage {
             .map(|folder| folder.join(&file))
             .filter(|path| path.is_file());
         let found = sibling.or_else(|| {
-            let root = self.notes_root()?;
-            let items = notes_core::load_tree(&root);
+            let items = notes_core::load_tree(&self.notes_root());
             find_note(&items, &file)
         });
         if let Some(path) = found {
             self.open_note(path, window, cx);
             return;
         }
-        let Some(root) = self.notes_root() else {
-            return;
-        };
+        let root = self.notes_root();
         let folder = self
             .open_note
             .as_ref()
@@ -634,9 +631,8 @@ impl NotesPage {
         self.remember_expanded();
         self.age_cache = None;
         self.note_names_stale = true;
-        if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope, cx);
-        }
+        let scope = self.notes_root();
+        self.refresh_tree(&scope, cx);
         cx.notify();
     }
 
@@ -653,9 +649,7 @@ impl NotesPage {
                 return;
             }
         }
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         match notes_core::duplicate_note(&scope, &path) {
             Ok(new_path) => {
                 if let Some(parent) = new_path.parent() {
@@ -710,9 +704,7 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         let folder = if path.is_dir() {
             path
         } else {

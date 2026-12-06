@@ -57,6 +57,20 @@ impl NotesPage {
         self.notice.as_ref().map(|notice| notice.text.clone())
     }
 
+    /// The pinned notes, in pin order — for the probe that proves a full pin
+    /// list refuses the new pin instead of evicting the oldest one.
+    #[doc(hidden)]
+    pub fn pinned_for_probe(&self) -> Vec<String> {
+        self.prefs.pinned.clone()
+    }
+
+    /// Sets the pin list outright — the probe's way to reach the cap without
+    /// pressing 200 times.
+    #[doc(hidden)]
+    pub fn set_pinned_for_probe(&mut self, pinned: Vec<String>) {
+        self.prefs.pinned = pinned;
+    }
+
     /// The search field — for headless probes (typing a term).
     #[doc(hidden)]
     pub fn search_handle(&self) -> &Entity<InputState> {
@@ -91,11 +105,11 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn run_search_for_probe(&mut self, term: String, cx: &mut Context<Self>) {
         let root = if self.search_all_notes {
-            Some(self.store_root.clone())
+            self.store_root.clone()
         } else {
             self.notes_root()
         };
-        let report = root.map(|root| notes_core::search_report(&root, &term));
+        let report = Some(notes_core::search_report(&root, &term));
         self.search_hits = report
             .as_ref()
             .map(|report| report.hits.clone())

@@ -446,9 +446,7 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         // the rows come from the tree already in hand: the row menu that opens
         // this card is drawn from that same tree, so there is no second walk
         self.folder_picker = Some(FolderPicker {

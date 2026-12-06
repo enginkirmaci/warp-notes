@@ -486,18 +486,15 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let outside_scope = self
-            .notes_root()
-            .is_some_and(|scope| !path.starts_with(&scope));
+        let outside_scope = !path.starts_with(self.notes_root());
         if outside_scope {
             self.notes_scope = None;
             self.prefs.notes_scope = None;
             self.prefs.save();
             self.tree_loaded_for = None;
         }
-        if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope, cx);
-        }
+        let scope = self.notes_root();
+        self.refresh_tree(&scope, cx);
         self.expand_to(&path);
         self.remember_expanded();
         self.open_note(path, window, cx);

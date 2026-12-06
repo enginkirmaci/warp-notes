@@ -1222,6 +1222,94 @@ fn the_counts_and_a_refresh_do_not_walk_the_tree_per_frame(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A full pin list refuses the new pin, naming the note that would have fallen
+/// off — it does not evict the oldest one in silence.
+///
+/// Search, tags and backlinks all announce their caps; the pins' 200 was a
+/// bare `truncate`, so the note at the end of the list disappeared with no
+/// word and the pin count in the head stayed at 200. The refusal is the same
+/// `NoticeKind::Info` vocabulary those use, and the pin list is untouched.
+#[gpui::test]
+fn a_full_pin_list_refuses_the_new_pin_and_names_the_one_it_kept(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-pin-cap");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // A full list, oldest last: the last entry is the one a truncate would
+    // have dropped. The pins are store-relative, as the prefs hold them.
+    let pinned: Vec<String> = (1..=200).map(|n| format!("note-{n:03}.md")).collect();
+    let oldest = pinned.last().cloned().expect("the fixture is not empty");
+    page.update(cx, |page, _| page.set_pinned_for_probe(pinned.clone()));
+
+    click(cx, "note-item-note.md");
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-pin");
+    cx.run_until_parked();
+
+    let after = page.read_with(cx, |page, _| page.pinned_for_probe());
+    assert_eq!(
+        after, pinned,
+        "the refusal leaves the pin list exactly as it was"
+    );
+    assert!(
+        !after.iter().any(|entry| entry == "note.md"),
+        "the new pin was not added either"
+    );
+    let notice = page
+        .read_with(cx, |page, _| page.notice_text_for_probe())
+        .expect("the refusal says something");
+    assert!(
+        notice.contains("Pin list is full"),
+        "the notice names the cap: {notice}"
+    );
+    assert!(
+        notice.contains("note-200"),
+        "the notice names the note it kept instead of dropping: {notice}"
+    );
+    assert!(
+        notice.contains(&oldest.trim_end_matches(".md").to_string()) || notice.contains("note-200"),
+        "the named note is the one at the end of the list: {notice}"
+    );
+
+    // One pinned note fewer makes room: the next press goes through.
+    page.update(cx, |page, _| {
+        let mut shorter = pinned.clone();
+        shorter.pop();
+        page.set_pinned_for_probe(shorter);
+    });
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-pin");
+    cx.run_until_parked();
+    let after = page.read_with(cx, |page, _| page.pinned_for_probe());
+    assert_eq!(after.len(), 200, "the press that fits lands");
+    assert_eq!(
+        after.first().map(String::as_str),
+        Some("projects/alpha/note.md"),
+        "the newest pin goes to the front, store-relative like the rest"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("note pinned")
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Closing a dialog or a menu hands the keyboard back to the list it was
 /// opened over. Before NT5 only the shortcut sheet restored focus, so
 /// escaping a rename left the keys on a field that was no longer drawn and

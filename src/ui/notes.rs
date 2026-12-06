@@ -45,7 +45,7 @@ use templates::{CreateMenu, TemplateMenu};
 use titlebar::{Notice, OpenTab, collect_note_names};
 use tree::ListScope;
 
-pub use tree::TREE_ROW_HEIGHT;
+pub use tree::{MAX_PINS, TREE_ROW_HEIGHT};
 
 // Ctrl+F: open the editor's find bar (bound in main.rs).
 gpui::actions!(warp_notes, [OpenFind]);

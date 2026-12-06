@@ -641,13 +641,27 @@ fn read_excerpt_for(path: &Path, term: &str) -> Option<String> {
 /// create_folder validate, and on Windows it returns `\\?\`-prefixed verbatim
 /// paths — normalize both sides to plain paths and compare components
 /// (case-insensitively on Windows) so mixed forms still pass containment.
+///
+/// The fallback is the **last line of defence**, so it refuses what it cannot
+/// resolve rather than trusting the string: with canonicalization unavailable,
+/// `.../notes/../outside` still *lexically* starts with `.../notes`, and the
+/// component comparison would wave it through. A `.` is harmless but equally
+/// unreduced, so both traversal components are refused — a resolved path can
+/// never contain either. Every caller builds names through
+/// [`sanitize_entry_name`] today; this is what keeps the guarantee if one ever
+/// stops.
 pub(crate) fn ensure_under_root(root: &Path, target: &Path) -> anyhow::Result<()> {
-    let root = plain_path(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
-    let target = plain_path(
-        target
-            .canonicalize()
-            .unwrap_or_else(|_| target.to_path_buf()),
-    );
+    let canonical_root = root.canonicalize();
+    let canonical_target = target.canonicalize();
+    // Only the branch that had to fall back to the lexical path needs the
+    // reduction guard: a path that canonicalized has no `.` or `..` left.
+    if canonical_target.is_err() && has_traversal(target) {
+        return Err(anyhow::anyhow!(
+            "the path names a parent or current directory, which cannot be contained"
+        ));
+    }
+    let root = plain_path(canonical_root.unwrap_or_else(|_| root.to_path_buf()));
+    let target = plain_path(canonical_target.unwrap_or_else(|_| target.to_path_buf()));
     let contained = if cfg!(windows) {
         let fold = |p: &Path| -> Vec<String> {
             p.components()
@@ -663,6 +677,16 @@ pub(crate) fn ensure_under_root(root: &Path, target: &Path) -> anyhow::Result<()
     } else {
         Err(anyhow::anyhow!("the path escapes the notes store"))
     }
+}
+
+/// Whether `path` names `.` or `..` anywhere in it.
+fn has_traversal(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    })
 }
 
 fn plain_path(path: PathBuf) -> PathBuf {
@@ -1069,6 +1093,57 @@ mod tests {
         assert!(ensure_under_root(&root, &tmp.join("outside")).is_err());
         assert!(ensure_under_root(&root, root.parent().unwrap()).is_err());
         assert!(ensure_under_root(&root, &root).is_ok());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The canonicalize-failure fallback is the last line of defence, so it
+    /// must not compare unnormalised components.
+    ///
+    /// `.../store/../outside` lexically starts with `.../store`, so a fallback
+    /// that only folded components would contain it — the `..` is what makes it
+    /// escape, and only resolving the path reveals that. The parent that does
+    /// not exist keeps canonicalization failing, which is exactly the branch
+    /// a caller reaches when it names a folder it is about to create.
+    #[test]
+    fn containment_rejects_traversal_when_canonicalization_fails() {
+        let tmp = std::env::temp_dir().join(format!("dt-notes-trav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("store");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(tmp.join("outside")).unwrap();
+
+        // a target that cannot canonicalize, whose `..` steps out of the store
+        let escaping = root.join("not-yet-created").join("../..").join("outside");
+        assert!(
+            escaping.canonicalize().is_err(),
+            "the fixture must not resolve"
+        );
+        let error = ensure_under_root(&root, &escaping).expect_err("the `..` is refused");
+        assert!(
+            error.to_string().contains("parent or current directory"),
+            "the refusal names what it will not trust: {error}"
+        );
+
+        // A leading `.` is refused on the same branch: `components()` folds an
+        // *interior* `.` away, but a leading one survives as `CurDir`, and a
+        // relative target can never be contained by an absolute store anyway.
+        let dotted = Path::new("./note.md");
+        assert!(
+            dotted.canonicalize().is_err(),
+            "the fixture must not resolve"
+        );
+        let error = ensure_under_root(&root, dotted).expect_err("a `.` is refused");
+        assert!(
+            error.to_string().contains("parent or current directory"),
+            "{error}"
+        );
+
+        // and a plain not-yet-created path is still inside: the guard must not
+        // refuse the ordinary create it exists to allow
+        let inside = root.join("not-yet-created");
+        assert!(inside.canonicalize().is_err());
+        ensure_under_root(&root, &inside).expect("a new child of the store is contained");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

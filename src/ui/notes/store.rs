@@ -13,12 +13,18 @@ use super::util::{collect_folder_counts, collect_note_paths, poll_wanted, same_t
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
 impl NotesPage {
-    pub(super) fn notes_root(&self) -> Option<PathBuf> {
+    /// The folder the tree, the editor and every write are scoped to.
+    ///
+    /// A window always has a store: `--store`, the remembered one or
+    /// [`crate::paths::default_store_root`] is created at launch, so this is a
+    /// path and never a capability the app lacks. The pinned repo narrows it;
+    /// everything else reads the store root.
+    pub(super) fn notes_root(&self) -> PathBuf {
         // the pinned scope decides — repo-scoped when launch or the up button
         // set one, whole-store otherwise
         match &self.notes_scope {
-            Some(repo) => Some(notes_core::repo_notes_root(&self.store_root, repo)),
-            None => Some(self.store_root.clone()),
+            Some(repo) => notes_core::repo_notes_root(&self.store_root, repo),
+            None => self.store_root.clone(),
         }
     }
 
@@ -27,9 +33,7 @@ impl NotesPage {
     pub(super) fn expand_to(&mut self, path: &Path) {
         let root = self.notes_root();
         for parent in path.ancestors().skip(1) {
-            if let Some(root) = &root
-                && parent.starts_with(root)
-            {
+            if parent.starts_with(&root) {
                 self.expanded.insert(parent.to_path_buf());
             }
             if parent.parent().is_none() {
@@ -51,15 +55,12 @@ impl NotesPage {
     }
 
     pub(super) fn reload_tree(&mut self, cx: &mut Context<Self>) {
-        if let Some(root) = self.notes_root() {
-            // keyed by PathBuf: to_str() collapses non-UTF-8 roots to "" and
-            // would re-walk the tree every frame
-            if self.tree_loaded_for.as_ref() != Some(&root) {
-                let tree = notes_core::load_tree(&root);
-                self.adopt_tree(root, tree, cx);
-            }
-        } else {
-            self.adopt_tree_empty(cx);
+        let root = self.notes_root();
+        // keyed by PathBuf: to_str() collapses non-UTF-8 roots to "" and
+        // would re-walk the tree every frame
+        if self.tree_loaded_for.as_ref() != Some(&root) {
+            let tree = notes_core::load_tree(&root);
+            self.adopt_tree(root, tree, cx);
         }
     }
 
@@ -266,7 +267,7 @@ impl NotesPage {
                 }
                 // the scope can have moved while the walk ran; a tree walked
                 // for another root is not installed
-                if this.notes_root().as_ref() != Some(&root) {
+                if this.notes_root() != root {
                     return;
                 }
                 // a quiet poll installs only a tree that actually moved: the
@@ -292,13 +293,7 @@ impl NotesPage {
     /// never a timer: an unchanged store's poll installs nothing, so it costs
     /// no walk either.
     pub(super) fn refresh_tags(&mut self, cx: &mut Context<Self>) {
-        let Some(scope) = self.notes_root() else {
-            self.tag_generation += 1;
-            self.tag_scan = Arc::new(TagScan::default());
-            self.tag_filter = None;
-            self.rebuild_filtered_tree();
-            return;
-        };
+        let scope = self.notes_root();
         self.tag_generation += 1;
         let generation = self.tag_generation;
         cx.spawn(async move |this, cx| {
@@ -402,9 +397,7 @@ impl NotesPage {
         cx: &mut Context<Self>,
         quiet: bool,
     ) {
-        let Some(root) = self.notes_root() else {
-            return;
-        };
+        let root = self.notes_root();
         // the poll rides the same background walk as a create's reload; a
         // quiet one installs only a tree that actually moved
         let before = quiet.then(|| self.tree.clone());

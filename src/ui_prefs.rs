@@ -122,8 +122,22 @@ impl Default for UiPrefs {
     }
 }
 
+/// The file the prefs live in: the probe's override when one is set, else the
+/// app's own settings file.
+///
+/// Every prefs read goes through here, so a poisoned lock used to be a panic
+/// on whichever frame happened to read first. A `RwLock` is poisoned only
+/// when a writer panicked mid-write, and this one's writer stores a whole
+/// `Option<PathBuf>` in one assignment: the value cannot be half-written, so
+/// the way the workspace's other locks do it — take the guard back out of the
+/// poison — is right here too. The override is a test hook and the write is
+/// one store, so recovering keeps behaviour identical to a clean lock.
 fn prefs_path() -> PathBuf {
-    if let Some(path) = PREFS_OVERRIDE.read().unwrap().clone() {
+    let override_path = PREFS_OVERRIDE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(path) = override_path {
         return path;
     }
     crate::paths::AppPaths::config_dir().join("settings.json")
@@ -211,7 +225,10 @@ impl UiPrefs {
             self.sort = "name".into();
         }
         self.recent = normalize_relative_list(self.recent, 20);
-        self.pinned = normalize_relative_list(self.pinned, 200);
+        // the pin cap is the list's, not a second number: a hand-edited file
+        // that is too long is trimmed here so the interactive refusal is the
+        // only path a person can reach the cap through
+        self.pinned = normalize_relative_list(self.pinned, crate::ui::notes::MAX_PINS);
         self.store_path = self
             .store_path
             .map(|path| path.trim().to_string())
@@ -258,7 +275,11 @@ static PREFS_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::n
 /// The headless probes' prefs-file override; see [`PREFS_OVERRIDE`].
 #[doc(hidden)]
 pub fn set_prefs_file_for_probe(path: Option<PathBuf>) {
-    *PREFS_OVERRIDE.write().unwrap() = path;
+    // the same recovery `prefs_path` uses: a poisoned override is one whose
+    // previous writer panicked, and the value it holds is whole either way
+    *PREFS_OVERRIDE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
 }
 
 #[cfg(test)]
@@ -499,6 +520,47 @@ mod tests {
         assert_eq!(saved["schema_version"], 1);
         assert_eq!(saved["list_width"], 400.0);
         set_prefs_file_for_probe(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A poisoned override is recovered, not a panic in every later prefs read.
+    ///
+    /// The lock is process-global and read on every prefs load and save, so a
+    /// panic while one thread held the write guard used to take the whole app
+    /// down on the next read. The guard is recovered out of the poison the way
+    /// the rest of the workspace does it; the value it holds is a whole
+    /// `Option<PathBuf>`, so recovering cannot hand back a half-written one.
+    #[test]
+    fn a_poisoned_override_is_recovered_not_a_panic() {
+        let _turn = PREFS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("warp-notes-prefs-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        set_prefs_file_for_probe(Some(path.clone()));
+
+        // Poison the lock the way a panicking writer would: take the write
+        // guard on another thread and unwind while it is held.
+        let poisoned = std::thread::spawn(|| {
+            let _guard = PREFS_OVERRIDE.write().expect("the override is free");
+            panic!("a writer panics mid-write");
+        })
+        .join();
+        assert!(poisoned.is_err(), "the lock is now poisoned");
+        assert!(PREFS_OVERRIDE.is_poisoned());
+
+        // Every prefs path still answers: the override first, else the app's
+        // own file — and neither panics.
+        assert_eq!(prefs_path(), path);
+        let _ = UiPrefs::load();
+        UiPrefs::default().save();
+        assert!(path.is_file(), "a save through a recovered lock writes");
+
+        // and setting it again works, because the writer recovers too
+        set_prefs_file_for_probe(None);
+        assert_ne!(prefs_path(), path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

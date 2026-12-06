@@ -151,9 +151,7 @@ impl NotesPage {
             self.backlinks_building = false;
             return;
         };
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         let Some(name) = open.file_name() else {
             return;
         };

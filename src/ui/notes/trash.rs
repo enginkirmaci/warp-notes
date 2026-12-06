@@ -36,9 +36,7 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         self.tab_menu = None;
         let open_before = self.open_note.clone();
         let affected = open_before
@@ -179,18 +177,15 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let outside_scope = self
-            .notes_root()
-            .is_some_and(|scope| !path.starts_with(&scope));
+        let outside_scope = !path.starts_with(self.notes_root());
         if outside_scope {
             self.notes_scope = None;
             self.prefs.notes_scope = None;
             self.prefs.save();
             self.tree_loaded_for = None;
         }
-        if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope, cx);
-        }
+        let scope = self.notes_root();
+        self.refresh_tree(&scope, cx);
         self.expand_to(path);
         self.remember_expanded();
         self.set_note_window_title(window);
@@ -266,9 +261,8 @@ impl NotesPage {
         }
         // the tree is the same, but a folder row that lost its last note may
         // not be; the card's count is re-read next frame either way
-        if let Some(scope) = self.notes_root() {
-            self.refresh_tree(&scope, cx);
-        }
+        let scope = self.notes_root();
+        self.refresh_tree(&scope, cx);
         cx.notify();
     }
 
@@ -293,7 +287,8 @@ impl NotesPage {
         }
         if let Some(path) = first {
             self.reveal_restored(&path, window, cx);
-        } else if let Some(scope) = self.notes_root() {
+        } else {
+            let scope = self.notes_root();
             self.refresh_tree(&scope, cx);
         }
         if restored == 0 {

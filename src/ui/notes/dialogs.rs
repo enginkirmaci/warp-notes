@@ -208,11 +208,6 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // a window with no scope has no store to rename in; the move prefill
-        // that used to read the scope is gone, so only the guard remains
-        if self.notes_root().is_none() {
-            return;
-        }
         let prefill = match kind {
             PromptKind::Rename => {
                 if target.is_dir() {
@@ -248,9 +243,7 @@ impl NotesPage {
         let Some(prompt) = self.prompt.clone() else {
             return;
         };
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         let value = self.prompt_input.read(cx).value().trim().to_string();
         let outcome = match prompt.kind {
             PromptKind::Rename => {

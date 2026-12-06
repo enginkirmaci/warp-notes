@@ -99,10 +99,7 @@ impl NotesPage {
         let root = if self.search_all_notes {
             self.store_root.clone()
         } else {
-            let Some(root) = self.notes_root() else {
-                return;
-            };
-            root
+            self.notes_root()
         };
         self.search_running = true;
         // a frame is what moves the chip and the OS title onto the new job

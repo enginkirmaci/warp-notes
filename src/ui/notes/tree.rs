@@ -34,6 +34,15 @@ pub(super) enum ListScope {
 /// One tree row: fixed, so `uniform_list` can size the whole list.
 pub const TREE_ROW_HEIGHT: f32 = 44.;
 
+/// How many notes the Pinned scope holds.
+///
+/// The list is persisted with the window's other remembered bits and drawn in
+/// one `uniform_list`, so it is a fixed budget rather than an unbounded
+/// history. Reaching it refuses the new pin — naming the note that would have
+/// fallen off — instead of dropping the oldest one in silence, which is how
+/// search, tags and backlinks already report their own caps.
+pub const MAX_PINS: usize = 200;
+
 /// The list head's counts: what the drawn tree holds, the store's total behind
 /// it, and the pins in scope — three numbers, because a filtered list must not
 /// read as the whole store.
@@ -106,9 +115,7 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         let parent = dragged
             .path
             .parent()
@@ -175,8 +182,25 @@ impl NotesPage {
             self.prefs.pinned.remove(index);
             self.notice(cx, NoticeKind::Info, "note unpinned");
         } else {
+            // A full pin list refuses the new pin instead of dropping the
+            // oldest one in silence: a pin that disappears on its own reads as
+            // a bug, and the note it was on is the one a person would want
+            // back. The refusal names that note, so unpinning it is one press
+            // away. Search, tags and backlinks all announce their caps the
+            // same way; the pins' cap is the list's length, not a walk.
+            if let Some(evicted) = pin_cap_overflow(&self.prefs.pinned, MAX_PINS) {
+                self.notice(
+                    cx,
+                    NoticeKind::Info,
+                    &format!(
+                        "Pin list is full ({MAX_PINS}); unpin {} first",
+                        pin_label(evicted)
+                    ),
+                );
+                cx.notify();
+                return;
+            }
             self.prefs.pinned.insert(0, relative);
-            self.prefs.pinned.truncate(200);
             self.notice(cx, NoticeKind::Info, "note pinned");
         }
         self.prefs.save();
@@ -903,7 +927,7 @@ impl NotesPage {
             .iter()
             .map(|relative| self.store_root.join(relative))
             .filter(|path| path.is_file())
-            .filter(|path| scope.as_ref().is_none_or(|scope| path.starts_with(scope)))
+            .filter(|path| path.starts_with(&scope))
             .collect()
     }
 
@@ -1701,5 +1725,57 @@ impl NotesPage {
         .w_full()
         .debug_selector(|| "notes-tree-rows".into())
         .into_any_element()
+    }
+}
+
+/// The pin a press at `cap` would have dropped, when the list is full.
+///
+/// The newest pin goes to the front, so the note at the end is the one a
+/// `truncate` would have taken. `None` means the press may go ahead: the list
+/// has room, and the caller inserts.
+fn pin_cap_overflow(pinned: &[String], cap: usize) -> Option<&str> {
+    if cap == 0 || pinned.len() < cap {
+        return None;
+    }
+    pinned.get(cap - 1).map(String::as_str)
+}
+
+/// How a pin is named in a notice: where the note lives, without the store
+/// root's absolute path and without the note's `.md` suffix.
+fn pin_label(relative: &str) -> String {
+    relative.strip_suffix(".md").unwrap_or(relative).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pin_cap_overflow, pin_label};
+
+    fn pins(count: usize) -> Vec<String> {
+        (1..=count).map(|n| format!("note-{n:03}.md")).collect()
+    }
+
+    #[test]
+    fn the_pin_cap_refuses_only_when_the_list_is_full() {
+        // room left: the press may go ahead
+        assert_eq!(pin_cap_overflow(&pins(199), 200), None);
+        // exactly full: the note at the end is the one that would have gone
+        assert_eq!(pin_cap_overflow(&pins(200), 200), Some("note-200.md"));
+        // over full (a hand-edited file): still the last one
+        assert_eq!(pin_cap_overflow(&pins(205), 200), Some("note-200.md"));
+        // an empty list never overflows, and a zero cap is a refusal for any
+        // length rather than a panic on `cap - 1`
+        assert_eq!(pin_cap_overflow(&[], 200), None);
+        assert_eq!(pin_cap_overflow(&[], 0), None);
+        assert_eq!(pin_cap_overflow(&pins(3), 0), None);
+    }
+
+    #[test]
+    fn a_pin_is_named_without_its_suffix_or_store_root() {
+        assert_eq!(pin_label("projects/alpha/note.md"), "projects/alpha/note");
+        assert_eq!(
+            pin_label("note"),
+            "note",
+            "a name without the suffix is kept"
+        );
     }
 }

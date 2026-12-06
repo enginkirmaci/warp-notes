@@ -29,9 +29,7 @@ pub(super) struct CreateMenu {
 
 impl NotesPage {
     pub(super) fn create_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.notes_root() else {
-            return;
-        };
+        let root = self.notes_root();
         let raw_name = self.create_name.read(cx).value().to_string();
         let raw_folder = self.create_folder.read(cx).value().to_string();
         let Some(name) = notes_core::sanitize_entry_name(raw_name.trim(), true) else {
@@ -112,9 +110,7 @@ impl NotesPage {
     /// writes into it, so Ctrl+N lands where the user is looking instead of
     /// always at the root.
     pub(super) fn create_folder_prefill(&self) -> String {
-        let Some(root) = self.notes_root() else {
-            return String::new();
-        };
+        let root = self.notes_root();
         let folder = self
             .tree_cursor
             .as_ref()
@@ -186,9 +182,7 @@ impl NotesPage {
     /// The existence check comes first, so a second press the same day is a
     /// plain open and never rewrites what the user wrote into the day.
     pub(super) fn open_todays_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(scope) = self.notes_root() else {
-            return;
-        };
+        let scope = self.notes_root();
         let (date, time) = templates::today();
         let path = templates::daily_path(&scope, &date);
         self.row_menu = None;
