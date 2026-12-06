@@ -480,11 +480,25 @@ pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(repo_notes_root.to_path_buf());
         let mut visited = 0usize;
+        // the budget is counted the way the kit counts it: the walk stops as
+        // soon as it *has* `SEARCH_FILE_CAP` notes, so a store holding notes
+        // past that budget is capped whether or not a further one was ever
+        // visited. Asking the queue instead (keeping on while notes remain
+        // unread) missed exactly the store that was one file over: the kit
+        // read 2000 of 2001, and the head said the answer was whole.
         'walk: while let Some(current) = queue.pop_front() {
+            if visited >= SEARCH_FILE_CAP {
+                capped = true;
+                break;
+            }
             let Ok(entries) = std::fs::read_dir(&current) else {
                 continue;
             };
             for entry in entries.flatten() {
+                if visited >= SEARCH_FILE_CAP {
+                    capped = true;
+                    break 'walk;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 match entry.file_type() {
                     Ok(kind) if kind.is_dir() => {
@@ -495,10 +509,6 @@ pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
                         }
                     }
                     Ok(_) if name.to_lowercase().ends_with(".md") => {
-                        if visited >= SEARCH_FILE_CAP {
-                            capped = true;
-                            break 'walk;
-                        }
                         visited += 1;
                         // the kit reads a note's content only when its name
                         // does not already match, and skips it when it is over
@@ -826,6 +836,41 @@ mod tests {
         let named = search_report(&root, "huge");
         assert_eq!(named.hits.len(), 1);
         assert!(!named.capped, "a note matched by name is not a size cap");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The verdict's budget is the kit's, counted the kit's way: the walk
+    /// stops as soon as it *has* `SEARCH_FILE_CAP` notes, so a store holding
+    /// notes past that budget is capped even when no extra note was ever
+    /// visited. A verdict that only fired on a 2001st visit read a truncated
+    /// answer as the whole store.
+    #[test]
+    fn the_search_report_counts_the_budget_the_way_the_kit_spends_it() {
+        let root = scratch("warp-notes-search-budget");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..SEARCH_FILE_CAP {
+            std::fs::write(root.join(format!("n{index:04}.md")), "plain\n").unwrap();
+        }
+        let exact = search_report(&root, "needle");
+        assert!(
+            !exact.capped,
+            "a store of exactly the budget was read whole"
+        );
+
+        std::fs::write(root.join("one-more.md"), "the needle is here\n").unwrap();
+        let over = search_report(&root, "needle");
+        assert!(
+            over.capped,
+            "a store with notes past the budget did not read them all"
+        );
+        assert!(
+            over.hits.len() < SEARCH_FILE_CAP,
+            "the budget bounds what the search read, so a store exactly over it \
+             cannot report every note: {} hits",
+            over.hits.len()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
