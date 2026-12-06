@@ -2028,6 +2028,90 @@ fn rename_updates_disk_editor_and_prefs(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The find bar's cache is keyed on the note it walked, and a rename rewrites
+/// that note's path without touching its text. If the key is not rewritten
+/// with it, the next frame reads the rename as "another document" and throws
+/// the matches away — a bar that says "No matches" over text that never moved.
+#[gpui::test]
+fn renaming_the_open_note_keeps_the_find_matches(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    // main.rs registers this; the probe builds the window directly
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-f",
+            warp_notes::ui::notes::OpenFind,
+            None,
+        )]);
+    });
+    let home = temp_home("warpnotes-probe-rename-find");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("note.md"), "# Note\n\nneedle and needle.\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // a find with the bar open, over a term the note really carries
+    cx.simulate_keystrokes("ctrl-f");
+    draw(cx);
+    cx.simulate_input("needle");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.find_hit_count_for_probe()),
+        2,
+        "the probe found both needles first"
+    );
+
+    // the rename lands with the find bar still open over the note — the
+    // verb is reachable from the row menu while the bar owns the field
+    let renamed = alpha.join("renamed.md");
+    let target = alpha.join("note.md");
+    cx.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.rename_through_prompt_for_probe(target, "renamed", window, cx);
+        });
+    });
+    draw(cx);
+    assert!(renamed.is_file(), "the rename landed on disk");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(renamed),
+        "the editor follows the renamed note"
+    );
+    assert!(
+        bounds(cx, "notes-find-bar").is_some(),
+        "the bar is still open over the renamed note"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.find_hit_count_for_probe()),
+        2,
+        "the matches belong to the text, which did not move with the file"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn move_note_updates_the_open_path(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -4646,6 +4730,98 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn shift_f10_opens_the_cursor_rows_actions(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-row-menu-key");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let focus = page.read_with(cx, |page, _| page.tree_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    // one step down, so the cursor is on a row whose menu is worth opening
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "notes-row-menu").is_some(),
+        "Shift+F10 opens the row menu for the keyboard, as the shortcut sheet says"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The pinned scope is the same list surface as the tree, so the sheet's
+/// "Row actions menu" chord has to open it there too — the pinned list has no
+/// other way to reach the menu with a keyboard.
+#[gpui::test]
+fn shift_f10_opens_the_row_menu_in_the_pinned_scope(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-pinned-menu-key");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    // pin the note through the row menu, then switch to the pinned scope
+    right_click(cx, "note-item-note.md");
+    click(cx, "notes-menu-pin");
+    click(cx, "notes-list-scope-pinned");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        None,
+        "the scope switch parked the cursor"
+    );
+
+    let focus = page.read_with(cx, |page, _| page.pinned_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(alpha.join("note.md")),
+        "the pinned list owns the cursor keys"
+    );
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-row-menu").is_some(),
+        "Shift+F10 opens the pinned row's menu"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
 fn a_row_menu_opened_low_stays_inside_a_short_window(cx: &mut TestAppContext) {
     let _guard = hold_home();
     cx.update(gpui_kit::init);
@@ -5314,6 +5490,70 @@ fn ctrl_n_then_enter_creates_the_note(cx: &mut TestAppContext) {
 
 /// Escape is the way back out: the form closes, nothing reaches the disk, and
 /// the list has the keys again so the next arrow moves the cursor.
+/// The folder field is a path, so a typed trailing or doubled separator is
+/// the user naming a folder, not part of its name: `meetings/` must create
+/// `meetings/<note>.md` instead of refusing the whole form.
+#[gpui::test]
+fn the_create_folder_field_ignores_a_trailing_separator(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-create-folder-slash");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_create_name(cx, &page, "standup");
+    let folder_handle = page.read_with(cx, |page, _| page.create_folder_input_handle().clone());
+    cx.update(|window, cx| {
+        folder_handle.update(cx, |field, cx| {
+            field.set_value("meetings/".to_string(), window, cx)
+        });
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        alpha.join("meetings/standup.md").is_file(),
+        "a trailing separator names the folder; the note lands inside it"
+    );
+
+    // and a doubled separator inside the path is the same folder
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_create_name(cx, &page, "second");
+    let folder_handle = page.read_with(cx, |page, _| page.create_folder_input_handle().clone());
+    cx.update(|window, cx| {
+        folder_handle.update(cx, |field, cx| {
+            field.set_value("meetings//standups".to_string(), window, cx)
+        });
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        alpha.join("meetings/standups/second.md").is_file(),
+        "an empty segment is skipped, not refused"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn escape_closes_the_create_form_without_writing(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -6029,6 +6269,69 @@ fn new_from_template_uses_the_template_body(cx: &mut TestAppContext) {
 /// "Today's note" creates `<scope>/journal/<today>.md` on the first press and
 /// opens the same file on the second — while an existing daily note keeps the
 /// bytes (and the mtime) the user last wrote.
+/// "New note here" is the plain create verb. A template picked by "New from
+/// template…" and then abandoned (the form closed) must not seed its body
+/// into the next note, which is what the create form's own paths all guard
+/// against — this one used to be the gap.
+#[gpui::test]
+fn an_abandoned_template_does_not_seed_new_note_here(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-template-leak");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let templates = store.join(".warp-notes/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("brief.md"), "# {{title}} brief\n").unwrap();
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(store.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // pick a template, then abandon the form
+    click_str(cx, "note-actions-note.md");
+    click(cx, "notes-menu-new-from-template");
+    click_str(cx, "notes-template-brief");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-create-form").is_none(),
+        "the abandoned form closed"
+    );
+
+    // the plain verb must not carry the template it left behind
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-new-note");
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "New note here opens the form"
+    );
+    cx.simulate_input("plain");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let created = alpha.join("plain.md");
+    assert!(created.is_file(), "the note was created");
+    assert_eq!(
+        std::fs::read_to_string(&created).unwrap(),
+        "",
+        "a plain new note is empty, never a template picked earlier"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn todays_note_creates_then_reopens(cx: &mut TestAppContext) {
     let _guard = hold_home();
