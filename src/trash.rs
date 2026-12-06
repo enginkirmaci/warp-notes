@@ -202,11 +202,25 @@ pub fn restore_entry(store_root: &Path, entry: &TrashEntry) -> anyhow::Result<Pa
     if payload.is_file() {
         // the name was claimed with an empty `create_new`; the restore is a
         // write into that claim, so a concurrent file can never be the target
-        let moved = std::fs::copy(&payload, &target).and_then(|_| std::fs::remove_file(&payload));
-        if let Err(err) = moved {
-            // leave nothing half-written behind at a name the user will see
+        if let Err(err) = std::fs::copy(&payload, &target) {
+            // nothing arrived at the target: drop the empty claim so the name
+            // the user will see is not a zero-byte file
             let _ = std::fs::remove_file(&target);
             return Err(err.into());
+        }
+        // The copy landed. A payload that cannot then be removed leaves the
+        // entry's own copy behind, which the purge will age out; that is a
+        // tidiness problem. Deleting the *restored* file because of it was a
+        // data problem: the note had already left the Trash, so the caller
+        // reported a failed restore while the user's text was gone from both
+        // places. The restored copy stays, and the Trash entry is retired
+        // below either way.
+        if let Err(err) = std::fs::remove_file(&payload) {
+            tracing::warn!(
+                "restored {} but could not retire its payload {}: {err}",
+                target.display(),
+                payload.display()
+            );
         }
     } else {
         std::fs::rename(&payload, &target)?;
@@ -439,6 +453,47 @@ mod tests {
         assert_eq!(restored, note);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "body");
         assert!(list_trash(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A restore whose payload cannot be retired still leaves the note
+    /// restored.
+    ///
+    /// The old path chained `copy(..).and_then(|_| remove_file(payload))` and,
+    /// on any error, deleted the freshly restored copy. When the copy had
+    /// already landed and only the payload removal failed — a file held open,
+    /// a read-only Trash directory — the note existed nowhere: gone from the
+    /// Trash entry the caller was told had failed, and re-deleted from the
+    /// store. The restored file now stays, and only a copy failure is an
+    /// error.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_keeps_the_note_when_the_payload_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch("warp-notes-trash-payload-locked");
+        let _ = std::fs::remove_dir_all(&root);
+        let note = seed_note(&root);
+        let entry = trash_entry(&root, &note).unwrap();
+
+        // make the entry's own directory unwritable so `remove_file` fails
+        // while `copy` out of it still works
+        let dir = batch_folder(&root, &entry.id);
+        let read_only = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(&dir, read_only).unwrap();
+
+        let restored = restore_entry(&root, &entry);
+
+        // restore the mode first so the assertions can read and clean up even
+        // if the call below is the one that fails
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let restored = restored.expect("the copy landed, so the restore succeeded");
+        assert_eq!(
+            std::fs::read_to_string(&restored).unwrap(),
+            "body",
+            "the note's text survives a payload that could not be retired"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
