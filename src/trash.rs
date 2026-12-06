@@ -193,11 +193,24 @@ pub fn restore_entry(store_root: &Path, entry: &TrashEntry) -> anyhow::Result<Pa
     }
     let target = store_root.join(relative);
     ensure_under_root(store_root, &target)?;
-    let target = unique_restore_path(target);
+    // a reference payload is checked against the same name, so nothing short
+    // of a restore can occupy the path `rename` is about to target
+    let target = unique_restore_path(&payload, target)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::rename(&payload, &target)?;
+    if payload.is_file() {
+        // the name was claimed with an empty `create_new`; the restore is a
+        // write into that claim, so a concurrent file can never be the target
+        let moved = std::fs::copy(&payload, &target).and_then(|_| std::fs::remove_file(&payload));
+        if let Err(err) = moved {
+            // leave nothing half-written behind at a name the user will see
+            let _ = std::fs::remove_file(&target);
+            return Err(err.into());
+        }
+    } else {
+        std::fs::rename(&payload, &target)?;
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(target)
 }
@@ -300,9 +313,32 @@ fn relative_to_store(store_root: &Path, target: &Path) -> anyhow::Result<PathBuf
     Ok(relative.to_path_buf())
 }
 
-fn unique_restore_path(target: PathBuf) -> PathBuf {
-    if !target.exists() {
-        return target;
+/// The path a restored payload may land on without destroying a live file.
+///
+/// A folder keeps its ` (restored N)` suffix (there is no exclusive `rename`
+/// for a directory). A file is written through an exclusive `create_new`
+/// instead: the first name the filesystem accepts is the one used, so the
+/// probe and the write cannot disagree even when another window is restoring
+/// the same entry at the same moment. Running out of names is an error, never
+/// a reused path — the entry stays in the Trash and the toast says why, which
+/// is the only safe answer when every spelling a restore could take is
+/// occupied.
+fn unique_restore_path(payload: &Path, target: PathBuf) -> anyhow::Result<PathBuf> {
+    // a folder has no exclusive claim: `rename` onto a path that exists fails,
+    // so a probe is as good as the filesystem will let this be
+    if !payload.is_file() {
+        if !target.exists() {
+            return Ok(target);
+        }
+        return Ok(suffixed_path(&target, None));
+    }
+    // a file: the first name `create_new` accepts is the one the copy then
+    // fills, so the probe and the write cannot disagree — not with this
+    // process, and not with a second window restoring the same entry. The
+    // original name is tried first, then ` (restored)`, then ` (restored 2)`
+    // and on; running out is an error, never a name already rejected.
+    if claim_file(&target) {
+        return Ok(target);
     }
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     let stem = target
@@ -320,11 +356,46 @@ fn unique_restore_path(target: PathBuf) -> PathBuf {
             format!(" (restored {version})")
         };
         let candidate = parent.join(format!("{stem}{suffix}{extension}"));
-        if !candidate.exists() {
-            return candidate;
+        if claim_file(&candidate) {
+            return Ok(candidate);
         }
     }
-    parent.join(format!("{stem} (restored){extension}"))
+    anyhow::bail!("no free name was found to restore into")
+}
+
+/// Claims `path` for a file restore: true when this call created the (empty)
+/// file, false when the name was already taken.
+fn claim_file(path: &Path) -> bool {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => {
+            drop(file);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The ` (restored N)` name beside `target`, for the folder case where the
+/// filesystem's own `rename` still refuses an occupied path.
+fn suffixed_path(target: &Path, version: Option<usize>) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let stem = target
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "restored".into());
+    let extension = target
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let suffix = match version {
+        None | Some(1) => " (restored)".to_string(),
+        Some(version) => format!(" (restored {version})"),
+    };
+    parent.join(format!("{stem}{suffix}{extension}"))
 }
 
 #[cfg(test)]
@@ -514,6 +585,60 @@ mod tests {
         assert!(batch.entries.is_empty());
         assert!(!batch_folder(&root, &batch.id).exists());
         assert!(list_trash(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A restore whose every ` (restored N)` name is taken must never reuse a
+    /// name it already rejected: the note is the user's only copy, and a
+    /// `rename` onto an occupied path destroys what was there.
+    #[test]
+    fn a_restore_never_overwrites_a_live_note() {
+        let root = scratch("warp-notes-trash-restore-collision");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let note = root.join("notes/note.md");
+        std::fs::write(&note, "the live note").unwrap();
+        let entry = trash_entry(&root, &note).unwrap();
+
+        // the original path and every ` (restored N)` name a restore could
+        // pick, each occupied by a live note of its own
+        std::fs::write(&note, "the note written since the trashing").unwrap();
+        let mut taken = vec![note.clone()];
+        for version in 1..=1000 {
+            let suffix = if version == 1 {
+                " (restored)".to_string()
+            } else {
+                format!(" (restored {version})")
+            };
+            let path = root.join(format!("notes/note{suffix}.md"));
+            std::fs::write(&path, "a live note this restore must not touch").unwrap();
+            taken.push(path);
+        }
+
+        // every spelling is taken, so the restore refuses: an error the card
+        // can report is the only safe answer, and it must leave the entry in
+        // the Trash so the user can free a name and try again
+        let err = restore_entry(&root, &entry).unwrap_err().to_string();
+        assert!(err.contains("no free name"), "the refusal says why: {err}");
+        assert!(
+            list_trash(&root).iter().any(|listed| listed.id == entry.id),
+            "the refused entry is still in the Trash"
+        );
+        // the note that was trashed is the one at the original path; every
+        // other name held a live note this restore had to leave alone
+        assert_eq!(
+            std::fs::read_to_string(&taken[0]).unwrap(),
+            "the note written since the trashing",
+            "the original path keeps its own body"
+        );
+        for path in &taken[1..] {
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                "a live note this restore must not touch",
+                "a live note was overwritten: {}",
+                path.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
