@@ -81,23 +81,24 @@ pub(super) fn format_label(format: &str) -> &'static str {
     }
 }
 
-/// The note's folder under the store root, compacted to `~/…` when it lives
-/// in the home folder. The head shows where the note sits, not its file name
-/// again.
-pub(super) fn compact_path(store_root: &Path, path: &Path) -> String {
+/// The note's folder, compacted to `~/…` when it lives in the home folder.
+/// The head shows where the note sits, not its file name again.
+///
+/// A store the app was handed outside the home folder has no home prefix to
+/// collapse and reads whole by construction, so there is one rule here: swap
+/// `$HOME` for `~` when the path leads with it. (An earlier version also
+/// tested the store root against `$HOME` for the "show it whole" case, but
+/// both arms returned the same string — and with `HOME` unset,
+/// `starts_with("")` is true of every path, so the test could never mean
+/// anything.)
+pub(super) fn compact_path(_store_root: &Path, path: &Path) -> String {
     let folder = path.parent().unwrap_or(path);
     let display = folder.display().to_string();
-    let shown = match std::env::var("HOME") {
+    match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && display.starts_with(&home) => {
             display.replacen(&home, "~", 1)
         }
         _ => display,
-    };
-    // a store root the app was handed: show it whole, not as the home prefix
-    if shown.starts_with('~') || store_root.starts_with(std::env::var("HOME").unwrap_or_default()) {
-        shown
-    } else {
-        folder.display().to_string()
     }
 }
 

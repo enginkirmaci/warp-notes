@@ -10,6 +10,7 @@ use std::sync::Arc;
 use warpui_kit_markdown::LiveEditorState;
 
 use super::NotesPage;
+use super::dialogs::PromptKind;
 use super::tree::ListScope;
 use super::util::collect_note_paths;
 
@@ -313,6 +314,31 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn find_hit_count_for_probe(&self) -> usize {
         self.find_hits.len()
+    }
+
+    /// The find bar's field — for the probe that types a term into it.
+    #[doc(hidden)]
+    pub fn find_input_handle(&self) -> Entity<InputState> {
+        self.find.clone()
+    }
+
+    /// Renames `target` to `name` through the same prompt the row menu opens,
+    /// without the menu: a probe needs the rename to land while another
+    /// surface (the find bar) still holds the keyboard, and a pointer press
+    /// would hand it back first.
+    #[doc(hidden)]
+    pub fn rename_through_prompt_for_probe(
+        &mut self,
+        target: PathBuf,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_prompt(PromptKind::Rename, target, window, cx);
+        self.prompt_input.update(cx, |field, cx| {
+            field.set_value(name.to_string(), window, cx)
+        });
+        self.confirm_prompt(window, cx);
     }
 
     /// How many notes a folder in the tree holds — for headless band probes.

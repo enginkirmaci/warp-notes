@@ -615,6 +615,14 @@ impl NotesPage {
             .tree_cursor
             .as_ref()
             .map(|path| rewrite_path(path, old, new));
+        // the find bar's cache is keyed on the open note's path: a rename moves
+        // the document to a new path without touching its text, so the key has
+        // to move with it or the next frame reads the rename as a note switch
+        // and throws away matches that are still on screen
+        self.find_note = self
+            .find_note
+            .as_ref()
+            .map(|path| rewrite_path(path, old, new));
         rewrite_pref_list(&mut self.prefs.recent, &self.store_root, old, new);
         rewrite_pref_list(&mut self.prefs.pinned, &self.store_root, old, new);
         self.prefs.save();
@@ -712,6 +720,10 @@ impl NotesPage {
             .map(|relative| relative.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         self.create_open = true;
+        // this is the plain "new note" verb: a template armed by an abandoned
+        // "New from template…" must not seed a body the user did not ask for
+        // (the same rule `open_create_form` and `close_create_form` keep)
+        self.create_template = None;
         self.create_folder
             .update(cx, |field, cx| field.set_value(relative, window, cx));
         self.create_name

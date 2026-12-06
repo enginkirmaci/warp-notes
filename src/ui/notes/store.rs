@@ -302,6 +302,10 @@ impl NotesPage {
         // tree under the pointer
         if self.prompt.is_some()
             || self.palette_open
+            // the picker's rows are the tree's folders and its selection is a
+            // row index: a poll that installs a tree mid-card moves the folder
+            // out from under the key the user pressed Enter on
+            || self.folder_picker.is_some()
             || self.trash_open
             || self.recovery_open
             || self.shortcut_open

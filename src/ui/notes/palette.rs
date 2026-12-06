@@ -261,10 +261,13 @@ impl NotesPage {
     /// the walk.
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut seeded = Vec::new();
-        if let Some(root) = self.notes_root() {
-            collect_palette_items(&self.tree, &root, &mut seeded);
-            seeded.sort_by(|left, right| left.relative.cmp(&right.relative));
-        }
+        // the seed is store-relative like the walk that replaces it, because
+        // `relative` is the key the pinned/recent order matches on and the
+        // line the row prints: seeding from the scope root made a repo-pinned
+        // window open with rows that could never match a pin, and with a path
+        // line that changed the moment the walk landed
+        collect_palette_items(&self.tree, &self.store_root, &mut seeded);
+        seeded.sort_by(|left, right| left.relative.cmp(&right.relative));
         self.palette_open = true;
         self.palette_selected = 0;
         // a reopened card starts at the top of a list, not where the last one

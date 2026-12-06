@@ -486,12 +486,20 @@ impl NotesPage {
         if self.find_revision == Some(revision) && self.find_note == note {
             return;
         }
-        // a note switch starts over: the old note's offsets mean nothing here
+        // a note switch starts over: the old note's offsets mean nothing here.
+        // The bar is closed by every switch anyway (`remember_open_state`),
+        // so this is the belt beside that brace — and it must not be reached
+        // by a rename, which keeps the document and changes only its path:
+        // `after_path_change` rewrites `find_note` with the path, so the
+        // guard above still holds for it. Recomputing here is the fallback
+        // when it does not, never a reason to throw the matches away.
         if self.find_note != note {
             self.find_hits.clear();
             self.find_index = 0;
             self.find_revision = Some(revision);
             self.find_note = note;
+            let term = self.find.read(cx).value().to_string();
+            self.run_find(term, cx);
             return;
         }
         let term = self.find.read(cx).value().to_string();

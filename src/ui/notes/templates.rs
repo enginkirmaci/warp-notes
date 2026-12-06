@@ -41,7 +41,14 @@ impl NotesPage {
         // optional subfolder under the root (sanitized per segment)
         let mut target = root.clone();
         if !raw_folder.trim().is_empty() {
-            for segment in raw_folder.trim().split(['/', '\\']) {
+            // an empty segment is a typed separator, not a name: `meetings/`
+            // and `a//b` name a folder, and refusing them said the folder was
+            // unusable when it was the trailing slash the user meant
+            for segment in raw_folder
+                .trim()
+                .split(['/', '\\'])
+                .filter(|segment| !segment.trim().is_empty())
+            {
                 match notes_core::sanitize_entry_name(segment, false) {
                     Some(clean) => target.push(clean),
                     None => {
