@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use warpui_kit_markdown::live::{
     InlineEmphasis, InlineObjectKind, LiveBlockKind, LiveDocument, LiveLine, LiveLineKind,
-    MarkdownLiveKind, parse_document,
+    MarkdownLiveKind, TableAlign, TableRow, parse_document,
 };
 
 /// The document's inline stylesheet: a readable measure, system fonts only,
@@ -66,7 +66,9 @@ pub fn to_html(title: &str, text: &str) -> String {
     for (index, block) in doc.blocks.iter().enumerate() {
         if matches!(
             block.kind,
-            LiveBlockKind::Code { .. } | LiveBlockKind::Frontmatter { .. }
+            LiveBlockKind::Code { .. }
+                | LiveBlockKind::Frontmatter { .. }
+                | LiveBlockKind::Table { .. }
         ) {
             block_at.insert(block.lines.start, index);
         }
@@ -90,6 +92,9 @@ pub fn to_html(title: &str, text: &str) -> String {
                         .map(|lang| format!(" class=\"language-{}\"", escape(lang)))
                         .unwrap_or_default();
                     let _ = writeln!(page, "<pre><code{class}>{}</code></pre>", escape(&body));
+                }
+                LiveBlockKind::Table { columns, rows, .. } => {
+                    renderer.table(&doc, text, columns, rows, &mut page);
                 }
                 _ => {}
             }
@@ -210,6 +215,14 @@ impl Renderer {
                 }
             }
             LiveLineKind::List(item) => {
+                // the quote closes before the list does: a list that drops a
+                // quote level leaves its `<li>` inside that quote, and a
+                // `</blockquote>` inside an open `<ul>` is not a document any
+                // browser renders the way the note reads. Only a depth change
+                // breaks the list — two items at one depth are one list.
+                if depth != self.quotes {
+                    self.break_lists(out);
+                }
                 self.sync_quotes(depth, out);
                 self.open_item(out, item.level, item.number.is_some());
                 if let Some(task) = &item.task {
@@ -298,6 +311,65 @@ impl Renderer {
     fn finish(&mut self, out: &mut String) {
         self.break_lists(out);
         self.sync_quotes(0, out);
+    }
+
+    /// A GFM table as one `<table>`: the header row from the block's first
+    /// line, the body rows after the delimiter, and the delimiter's own
+    /// alignment on each cell. The rows are the parser's, not a second split
+    /// of the pipes, and every cell's text goes through `inline`, so emphasis,
+    /// links and the escape boundary behave exactly as they do in prose.
+    fn table(
+        &mut self,
+        document: &LiveDocument,
+        text: &str,
+        columns: &[TableAlign],
+        rows: &[TableRow],
+        out: &mut String,
+    ) {
+        // the table is its own block: nothing open above it can hold it
+        self.break_lists(out);
+        self.sync_quotes(0, out);
+        out.push_str("<table>\n");
+        for (index, row) in rows.iter().enumerate() {
+            let header = index == 0;
+            let cell = if header { "th" } else { "td" };
+            out.push_str("<tr>");
+            // the parser guarantees a header line's cell count matches the
+            // delimiter's; a body row may be short or long, so the columns
+            // decide how many cells the row draws
+            for (column, alignment) in columns.iter().enumerate() {
+                let align = match alignment {
+                    TableAlign::Left => "left",
+                    TableAlign::Center => "center",
+                    TableAlign::Right => "right",
+                };
+                let body = self.cell(document, text, row, column);
+                let _ = write!(out, "<{cell} style=\"text-align:{align}\">{body}</{cell}>");
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</table>\n");
+    }
+
+    /// One table cell's rendered content, trimmed of the padding the pipes
+    /// leave behind. The parser re-parsed each cell as its own inline run and
+    /// hung those spans and objects on the row's line, so the cell renders
+    /// through the same `inline` walk prose does — emphasis and links inside a
+    /// cell behave exactly as they do in a paragraph.
+    fn cell(&self, document: &LiveDocument, text: &str, row: &TableRow, column: usize) -> String {
+        let Some(range) = row.cells.get(column) else {
+            return String::new();
+        };
+        let Some(line) = document.lines.get(row.line) else {
+            return String::new();
+        };
+        let raw = &text[range.clone()];
+        let start = range.start + (raw.len() - raw.trim_start().len());
+        let end = range.end.saturating_sub(raw.len() - raw.trim_end().len());
+        if start >= end {
+            return String::new();
+        }
+        self.inline(text, line, start, end).trim().to_string()
     }
 
     /// One line's inline content between `start` and `end`: atomic objects
@@ -538,5 +610,72 @@ mod tests {
             );
         }
         assert!(html.contains("<pre><code>"), "indented code is a block");
+    }
+
+    /// A table is one block, not three paragraphs: the delimiter row is
+    /// source syntax and must not reach the document, and the cells become a
+    /// real `<table>` so the page reads the way the editor draws it.
+    #[test]
+    fn a_gfm_table_renders_as_a_table() {
+        let html = to_html("Table", "| a | b |\n| --- | ---: |\n| 1 | 2 |\n");
+        assert!(
+            html.contains("<table>"),
+            "a table block becomes a table: {html}"
+        );
+        assert!(
+            !html.contains("| --- |"),
+            "the delimiter row is syntax, never prose: {html}"
+        );
+        assert!(
+            !html.contains("<p>| a | b |</p>"),
+            "the rows are not paragraphs of pipes: {html}"
+        );
+        assert!(
+            html.contains(">a</th>") && html.contains(">1</td>"),
+            "the header and the body cell land in their own cells: {html}"
+        );
+        assert!(
+            html.contains("<th style=\"text-align:right\">b</th>"),
+            "the delimiter's alignment travels: {html}"
+        );
+    }
+
+    /// A table inside a blockquote still closes its containers in order.
+    #[test]
+    fn a_quoted_table_closes_its_blockquote() {
+        let html = to_html("Q", "> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n");
+        assert!(html.contains("</blockquote>"), "the quote closes: {html}");
+        assert_eq!(
+            html.matches("<blockquote>").count(),
+            html.matches("</blockquote>").count()
+        );
+    }
+
+    /// Stepping out of a quoted list into a top-level list must close the
+    /// item and the list *before* the blockquote, or the document nests a
+    /// `</blockquote>` inside an `<li>` and the second list renders outside
+    /// its own container.
+    #[test]
+    fn leaving_a_quoted_list_closes_the_list_before_the_quote() {
+        let html = to_html("Lists", "> - a\n\n- b\n");
+        let close_quote = html.find("</blockquote>").expect("the quote closes");
+        assert!(
+            html.find("</li>").is_some_and(|at| at < close_quote),
+            "the quoted item closes before its quote: {html}"
+        );
+        assert!(
+            html.find("</ul>").is_some_and(|at| at < close_quote),
+            "the quoted list closes before its quote: {html}"
+        );
+        assert_eq!(
+            html.matches("<ul>").count(),
+            html.matches("</ul>").count(),
+            "every list closes: {html}"
+        );
+        assert_eq!(
+            html.matches("<li>").count(),
+            html.matches("</li>").count(),
+            "every item closes: {html}"
+        );
     }
 }
