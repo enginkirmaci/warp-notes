@@ -10,6 +10,8 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
+![Warp Notes: the live editor rendering a design note with its properties and a code block](docs/screenshots/editor.png)
+
 ## Run
 
 ```sh
