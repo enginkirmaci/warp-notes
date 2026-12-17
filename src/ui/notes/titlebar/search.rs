@@ -81,14 +81,56 @@ pub(in crate::ui::notes) fn match_ranges(text: &str, term: &str) -> Vec<std::ops
 }
 
 impl NotesPage {
+    /// Whether a search should walk the whole store: explicitly asked, or
+    /// there is no repo pin for "this repo" to mean.
+    pub(in crate::ui::notes) fn search_covers_all_notes(&self) -> bool {
+        self.search_all_notes || self.notes_scope.is_none()
+    }
+
+    /// Clears the field and cancels any walk still in flight. `set_value` does
+    /// not emit `Change`, so without bumping the generation a debounced walk
+    /// from the old term could land after this and repopulate the hits.
+    pub(in crate::ui::notes) fn clear_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_generation += 1;
+        self.search_running = false;
+        self.search_hits.clear();
+        self.search_capped = false;
+        self.search_selected = 0;
+        self.search
+            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// The repo pin was dropped: "this repo" no longer names a scope, so the
+    /// chip and the next search are for the whole store. An active query is
+    /// rerun instead of showing the old repo's hits under the new label.
+    pub(in crate::ui::notes) fn reset_search_scope_after_pin_drop(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_all_notes = true;
+        let term = self.search.read(cx).value().to_string();
+        if !term.trim().is_empty() {
+            self.run_search(term, cx);
+        }
+        cx.notify();
+    }
+
     pub(in crate::ui::notes) fn run_search(&mut self, term: String, cx: &mut Context<Self>) {
         self.search_generation += 1;
         let generation = self.search_generation;
         let term = term.trim().to_string();
         self.search_selected = 0;
+        // The old term's rows are not this term's answer: clear them before
+        // the debounce, so a press or click during the wait cannot open a hit
+        // for a query the user has already replaced.
+        self.search_hits.clear();
+        self.search_capped = false;
         if term.is_empty() {
-            self.search_hits.clear();
-            self.search_capped = false;
             // a cleared field ends the visible search even if a walk from the
             // previous term is still in flight; its answer is superseded and
             // skipped below
@@ -96,7 +138,7 @@ impl NotesPage {
             cx.notify();
             return;
         }
-        let root = if self.search_all_notes {
+        let root = if self.search_covers_all_notes() {
             self.store_root.clone()
         } else {
             self.notes_root()
@@ -133,6 +175,7 @@ impl NotesPage {
                     this.search_capped = report.capped;
                     this.search_hits = report.hits;
                     this.search_selected = 0;
+                    this.search_scroll.scroll_to_item(0);
                     this.search_running = false;
                     cx.notify();
                 }
@@ -169,13 +212,10 @@ impl NotesPage {
         let Some(hit) = self.search_hits.get(index).cloned() else {
             return;
         };
-        self.search
-            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
-        self.search_hits.clear();
-        self.search_selected = 0;
+        self.clear_search(window, cx);
         self.search_results_open = false;
         if new_tab {
-            self.open_note_new_tab(hit.path, window, cx);
+            self.open_note_anywhere_in_new_tab(hit.path, window, cx);
         } else {
             self.open_note_anywhere(hit.path, window, cx);
         }
@@ -206,6 +246,7 @@ impl NotesPage {
         }
         self.search_results_open = true;
         self.search_selected = 0;
+        self.search_scroll.scroll_to_item(0);
         self.palette_open = false;
         self.trash_open = false;
         self.recovery_open = false;
@@ -226,7 +267,7 @@ impl NotesPage {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
         } else {
-            window.focus(&self.tree_focus, cx);
+            self.restore_focus(window, cx);
         }
         cx.notify();
     }
@@ -249,14 +290,19 @@ impl NotesPage {
             .flex_col()
             .gap_1()
             .max_h(px(470.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.search_scroll);
         if hits.is_empty() {
             list = list.child(
                 div()
                     .py_4()
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_faint())
-                    .child("No matches."),
+                    .child(if self.search_running {
+                        "Searching…"
+                    } else {
+                        "No matches."
+                    }),
             );
         }
         for (index, hit) in hits.iter().take(shown).enumerate() {
@@ -279,10 +325,7 @@ impl NotesPage {
                     .when(index == selected, |row| row.bg(theme::raised()))
                     .hover(|row| row.bg(theme::raised()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.search
-                            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
-                        this.search_hits.clear();
-                        this.search_selected = 0;
+                        this.clear_search(window, cx);
                         this.open_note_anywhere(path.clone(), window, cx);
                         this.search_results_open = false;
                         cx.notify();
@@ -314,7 +357,7 @@ impl NotesPage {
                     .child(highlighted_excerpt(window, &excerpt, &term)),
             );
         }
-        let scope_label = if self.search_all_notes {
+        let scope_label = if self.search_covers_all_notes() {
             "All notes".to_string()
         } else {
             self.notes_scope.clone().unwrap_or_else(|| "Repo".into())
@@ -383,7 +426,11 @@ impl NotesPage {
                                 div()
                                     .text_size(px(theme::font_meta()))
                                     .text_color(theme::text_faint())
-                                    .child(format!("{shown} of {}", hits.len())),
+                                    .child(if self.search_running {
+                                        "Searching…".to_string()
+                                    } else {
+                                        format!("{shown} of {}", hits.len())
+                                    }),
                             )
                             // a capped walk is not an empty one: say so once,
                             // in the head, instead of letting the list read as
@@ -467,7 +514,7 @@ impl NotesPage {
             return None;
         }
         let hits = &self.search_hits;
-        let scope_label = if self.search_all_notes {
+        let scope_label = if self.search_covers_all_notes() {
             "All notes".to_string()
         } else {
             self.notes_scope.clone().unwrap_or_else(|| "Repo".into())
@@ -502,7 +549,9 @@ impl NotesPage {
                     div()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_faint())
-                        .child(if self.search_capped {
+                        .child(if self.search_running {
+                            "Searching…".to_string()
+                        } else if self.search_capped {
                             format!("{} hit(s) · {CAPPED_SEARCH_WORD}", hits.len())
                         } else {
                             format!("{} hit(s)", hits.len())
@@ -516,7 +565,11 @@ impl NotesPage {
                     .py_2()
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_faint())
-                    .child("No matches."),
+                    .child(if self.search_running {
+                        "Searching…"
+                    } else {
+                        "No matches."
+                    }),
             );
         }
         // a popup is a glance, not a list: the design caps it and the tree
@@ -541,9 +594,7 @@ impl NotesPage {
                     .when(selected, |row| row.bg(theme::raised()))
                     .hover(|s| s.bg(theme::raised()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.search
-                            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
-                        this.search_hits.clear();
+                        this.clear_search(window, cx);
                         this.search_results_open = false;
                         this.open_note_anywhere(path.clone(), window, cx);
                     }))

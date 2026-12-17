@@ -104,6 +104,7 @@ impl NotesPage {
             toast = toast.child(
                 div()
                     .id("notes-toast-close")
+                    .debug_selector(|| "notes-toast-close".into())
                     .a11y_button("Dismiss notification")
                     .cursor_pointer()
                     .flex_shrink_0()

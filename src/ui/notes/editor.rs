@@ -6,7 +6,7 @@ use crate::theme;
 use crate::ui::A11y;
 use crate::ui::icon;
 use gpui::prelude::*;
-use gpui::{App, Context, FontWeight, MouseButton, SharedString, WeakEntity, Window, div, px};
+use gpui::{App, Context, FontWeight, SharedString, WeakEntity, Window, div, px};
 use std::path::{Path, PathBuf};
 use warpui_kit_core::{motion, shell};
 use warpui_kit_markdown::live::LiveLineKind;
@@ -891,15 +891,12 @@ impl NotesPage {
                     .child(
                         warpui_kit_core::controls::icon_button("note-verbs", "Note menu")
                             .debug_selector(|| "note-verbs".into())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
-                                    if let Some(path) = verbs_path.clone() {
-                                        this.open_row_menu(path, false, event.position, cx);
-                                    }
-                                    cx.stop_propagation();
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                if let Some(path) = verbs_path.clone() {
+                                    this.open_row_menu(path, false, event.position(), cx);
+                                }
+                                cx.stop_propagation();
+                            }))
                             .child(icon(
                                 "icons/icon-more.svg",
                                 px(theme::icon_small()),
@@ -949,7 +946,9 @@ impl NotesPage {
 
     pub(super) fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.open_note.is_none() {
-            let can_create = self.notes_scope.is_some() || !self.tree.is_empty();
+            // The store root exists from launch: an empty whole-store window
+            // still offers the first note, as the empty-state sentence says.
+            let can_create = true;
             return div()
                 .id("notes-empty")
                 .debug_selector(|| "notes-empty".into())

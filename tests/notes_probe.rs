@@ -9284,3 +9284,1214 @@ fn alt_s_switches_the_trees_order(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A buffer the Trash would take must have its recovery copy *before* the
+/// note moves. If that copy cannot be written, the Trash is cancelled and the
+/// buffer stays parked in memory; the note is still in the store.
+#[gpui::test]
+fn trashing_aborts_when_the_recovery_copy_cannot_be_written(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = temp_home("warpnotes-probe-trash-park-fail");
+    let _home = HomeSwap::set(&home);
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    // the recovery folder cannot be created or written: a file sits at its
+    // place, the deterministic version of a full or read-only settings dir
+    let recovery = recovery_dir(&home);
+    std::fs::create_dir_all(recovery.parent().unwrap()).unwrap();
+    std::fs::write(&recovery, "not a directory").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // edit, then let an outside writer claim the note: the buffer is parked as
+    // a conflict and is the only copy of the typed text once the note moves
+    let live = bounds(cx, "notes-live").expect("the live editor renders");
+    cx.simulate_click(
+        Point::new(
+            live.origin.x + live.size.width / 2.,
+            live.origin.y + live.size.height / 2.,
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.simulate_input("only copy of this text");
+    cx.run_until_parked();
+    std::fs::write(&note, "# Note\n\nan outside edit\n").unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "note-conflict").is_some(),
+        "the buffer conflicted with the outside edit"
+    );
+
+    trash_open_note(cx);
+    assert!(
+        note.is_file(),
+        "the note must not move when its buffer cannot be parked first"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.open_note_path(), Some(note.clone()));
+        assert!(
+            page.parked_buffers_for_probe().contains(&note),
+            "the buffer stays parked in memory"
+        );
+        assert!(
+            page.notice_text_for_probe()
+                .is_some_and(|text| text.contains("Trash cancelled")),
+            "the refusal explains itself: {:?}",
+            page.notice_text_for_probe()
+        );
+    });
+    assert!(
+        warp_notes::trash::list_trash(&home.join("notes")).is_empty(),
+        "nothing reached the Trash"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Undo opens what restore actually produced. A live note recreated at the
+/// old path is not the restored copy; opening it would show the wrong text.
+#[gpui::test]
+fn trash_undo_opens_the_restored_copy_when_the_old_name_is_taken(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-trash-undo-collision");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    trash_open_note(cx);
+    // someone creates a new note at the old name while the Trash entry waits
+    std::fs::write(&note, "new live body").unwrap();
+    click(cx, "notes-toast-action");
+
+    let restored = alpha.join("note (restored).md");
+    assert_eq!(
+        std::fs::read_to_string(&restored).unwrap(),
+        "# Note\n\nHello **world**.\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "new live body",
+        "the live note at the old name is untouched"
+    );
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.open_note_path(), Some(restored.clone()));
+        assert!(
+            page.editor_value(cx).contains("Hello **world**"),
+            "the editor shows the restored text, not the live note"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The folder case of the same collision: the open child is reopened under
+/// the ` (restored)` folder, never under the live folder that took its name.
+#[gpui::test]
+fn trash_undo_reopens_a_folder_child_under_the_restored_folder(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-trash-undo-folder-collision");
+    let alpha = home.join("notes/projects/alpha");
+    let folder = alpha.join("archive");
+    let inside = folder.join("inside.md");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&inside, "inside").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(inside.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click_str(cx, "note-actions-archive");
+    click(cx, "notes-menu-trash");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&inside, "live inside").unwrap();
+    click(cx, "notes-toast-action");
+
+    let restored = alpha.join("archive (restored)/inside.md");
+    assert_eq!(std::fs::read_to_string(&restored).unwrap(), "inside");
+    assert_eq!(
+        std::fs::read_to_string(&inside).unwrap(),
+        "live inside",
+        "the live folder is untouched"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.open_note_path(), Some(restored.clone()));
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A mistyped `--store` is created for this window to use, but never written
+/// to the prefs: the next bare launch keeps the store that existed before.
+#[gpui::test]
+fn a_missing_launch_store_is_not_remembered(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-store-missing");
+    let _home = HomeSwap::set(&home);
+    let keep = home.join("notes");
+    let settings = home.join("settings.json");
+    std::fs::write(
+        &settings,
+        serde_json::json!({
+            "schema_version": 1,
+            "store_path": keep.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let missing = home.join("notse");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(missing.clone()),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let prefs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        prefs["store_path"],
+        keep.to_string_lossy().as_ref(),
+        "a typo must not repoint every later launch"
+    );
+    assert!(
+        missing.is_dir(),
+        "the current window still has the store it was launched with"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Editing with the find bar open recomputes the count and ranges, but must
+/// not move the editor selection back onto the first match while the user is
+/// typing at another caret.
+#[gpui::test]
+fn a_document_edit_does_not_steal_the_caret_from_the_find_bar(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-f",
+            warp_notes::ui::notes::OpenFind,
+            None,
+        )]);
+    });
+    let home = temp_home("warpnotes-probe-find-caret");
+    let note = home.join("notes/projects/alpha/note.md");
+    std::fs::write(&note, "# Note\n\nneedle one\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: None,
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("needle");
+    cx.run_until_parked();
+    let first = page.read_with(cx, |page, cx| page.editor_selected_range(cx));
+    let text = page.read_with(cx, |page, cx| page.editor_value(cx));
+    assert_eq!(&text[first], "needle");
+
+    // move to the document start and focus the editor while the find bar is
+    // still open, then type
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..0, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_input("X");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let selected = page.read_with(cx, |page, cx| page.editor_selected_range(cx));
+    assert_eq!(
+        selected,
+        1..1,
+        "the caret stays after the typed character; the recompute must not select a match"
+    );
+    assert!(
+        page.read_with(cx, |page, cx| page.editor_value(cx))
+            .starts_with("X# Note"),
+        "the typed character landed at the caret"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The chip row is its own pane: Delete there must not reach the tree's
+/// cursor verb and trash the note behind the dimmed row.
+#[gpui::test]
+fn tree_verbs_do_not_fire_from_the_tag_chip_row(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-tag-keys");
+    let alpha = home.join("notes/projects/alpha");
+    let tagged = alpha.join("tagged.md");
+    std::fs::write(&tagged, "# Tagged\n\n#ideas\n").unwrap();
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert!(
+        bounds(cx, "notes-tag-chip-ideas").is_some(),
+        "the chip row is drawn"
+    );
+
+    click(cx, "note-item-tagged.md");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("alt-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        tagged.is_file(),
+        "Delete on a chip must not trash the tree cursor's note"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Opening a note that the tag chip hides must not arm the tree cursor on it:
+/// a following tree verb would otherwise act on an invisible row.
+#[gpui::test]
+fn a_filtered_out_note_does_not_arm_the_tree_cursor(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-hidden-cursor");
+    let alpha = home.join("notes/projects/alpha");
+    let tagged = alpha.join("tagged.md");
+    let hidden = alpha.join("hidden.md");
+    std::fs::write(&tagged, "# Tagged\n\n#ideas\n").unwrap();
+    std::fs::write(&hidden, "# Hidden\n\nno tags\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    click(cx, "notes-tag-chip-ideas");
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert!(
+        bounds(cx, "note-item-hidden.md").is_none(),
+        "the chip hides the note"
+    );
+
+    // open the hidden note through quick open, which reads the whole store
+    cx.simulate_keystrokes("ctrl-p");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_palette(cx, &page, "hidden");
+    click(cx, "palette-row-0");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(hidden.clone()),
+        "the hidden note opened"
+    );
+    assert_ne!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(hidden.clone()),
+        "the cursor must not point at a row the filter hides"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert!(hidden.is_file(), "a tree verb must not trash a hidden note");
+    assert!(tagged.is_file(), "nor the visible one by accident");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A fresh whole-store window (no repo pin, empty store) still offers the
+/// first note: both the list head's plus and the empty-state button draw.
+#[gpui::test]
+fn an_empty_whole_store_offers_the_create_controls(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-empty-root");
+    let empty = home.join("empty-store");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(empty.clone()),
+            repo_scope: None,
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "note-new").is_some(),
+        "the list head offers New note"
+    );
+    assert!(
+        bounds(cx, "notes-empty-new").is_some(),
+        "the empty state offers New note"
+    );
+    click(cx, "notes-empty-new");
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "the empty state starts the new-note form"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Closing the last tab removes the editor from the frame; the window chords
+/// must still reach the page root instead of dying on the removed handle.
+#[gpui::test]
+fn closing_the_last_tab_keeps_the_window_chords_alive(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-last-tab-focus");
+    let note = home.join("notes/projects/alpha/note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    assert!(
+        bounds(cx, "notes-empty").is_some(),
+        "the empty state is drawn"
+    );
+
+    cx.simulate_keystrokes("ctrl-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "palette-card").is_some(),
+        "Ctrl+P still answers after the last tab closed"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Switching section removes the old controls from the frame; the section
+/// chord must still answer, and the hidden list must not hold or receive the
+/// keys.
+#[gpui::test]
+fn sections_and_the_list_keep_a_live_keyboard_focus_target(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-section-focus");
+    let note = home.join("notes/projects/alpha/note.md");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // from the list, Ctrl+, goes to Settings and Ctrl+, comes back
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_none(),
+        "Settings replaced Notes"
+    );
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "Ctrl+, still returns to Notes after the section switch"
+    );
+
+    // hide the list while the tree owns the keys: Ctrl+\ must still answer
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-\\");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(bounds(cx, "notes-sidebar").is_none(), "the list is hidden");
+    cx.simulate_keystrokes("ctrl-\\");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "the hide chord still answers from the editor"
+    );
+
+    // hide it again and ask for the tree: the chord reveals it rather than
+    // focusing a hidden pane
+    cx.simulate_keystrokes("ctrl-\\");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "Ctrl+Shift+E reveals a hidden list before focusing it"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A modal owns the keyboard: no page chord runs behind it, and Escape still
+/// closes it because its own field kept the focus.
+#[gpui::test]
+fn a_modal_gates_the_page_chords_while_it_is_open(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-modal-keys");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "note-item-note.md");
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // quick open: Ctrl+N must not open the create form behind the card
+    cx.simulate_keystrokes("ctrl-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(bounds(cx, "palette-card").is_some(), "quick open is up");
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "palette-card").is_some(),
+        "the palette is still up"
+    );
+    assert!(
+        bounds(cx, "note-create-form").is_none(),
+        "Ctrl+N did not open the create form behind the palette"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "palette-card").is_none(),
+        "Escape still closes the card whose field kept the focus"
+    );
+
+    // rename prompt: Ctrl+K must not move the focus to the search field
+    cx.simulate_keystrokes("ctrl-shift-e f2");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-prompt-card").is_some(),
+        "the rename prompt is up"
+    );
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-prompt-card").is_none(),
+        "Escape still closes the prompt after Ctrl+K"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An error raised while a modal card stays open must be above its scrim,
+/// not dimmed and unclickable underneath it.
+#[gpui::test]
+fn a_toast_from_a_modal_is_above_its_scrim(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-modal-toast");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "note-item-note.md");
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-shift-e f2");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    set_prompt(cx, &page, "task");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-prompt-card").is_some(),
+        "the prompt stays open on error"
+    );
+    assert!(
+        bounds(cx, "notes-toast").is_some(),
+        "the error toast is raised"
+    );
+
+    click(cx, "notes-toast-close");
+    assert!(
+        bounds(cx, "notes-toast").is_none(),
+        "the click reached the toast above the prompt's scrim"
+    );
+    assert!(
+        bounds(cx, "notes-prompt-card").is_some(),
+        "the prompt is still open; the click did not hit its scrim"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A new term's rows are not the old term's rows: the previous hits are gone
+/// while the debounce and walk run, so Enter cannot open a stale result.
+#[gpui::test]
+fn a_new_search_term_drops_the_previous_hits_until_the_walk_lands(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-stale");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("alpha", window, cx));
+        page.update(cx, |page, cx| page.run_search_for_probe("alpha".into(), cx));
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)) > 0,
+        "the first query found notes"
+    );
+
+    // a new term starts a new debounce: the old hits must not remain clickable
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| {
+            field.set_value("beta", window, cx);
+        });
+    });
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.run_debounced_search_for_probe("beta".into(), cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)),
+        0,
+        "the old term's hits are gone before the new walk lands"
+    );
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.focus(window, cx));
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        None,
+        "Enter cannot open a hit from the superseded query"
+    );
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)) > 0,
+        "the new term's hits land once its walk completes"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Clearing the field cancels the pending walk: the old answer cannot land
+/// after the clear and repopulate the hits.
+#[gpui::test]
+fn clearing_a_search_during_the_debounce_stays_cleared(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-clear");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update(|_, cx| {
+        page.update(cx, |page, cx| {
+            page.run_debounced_search_for_probe("alpha".into(), cx)
+        })
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.focus(window, cx));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert_eq!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)),
+        0,
+        "the cancelled walk did not repopulate the cleared field"
+    );
+    assert_eq!(
+        cx.read_entity(&page, |page, _| page.search_walks_for_probe()),
+        0,
+        "the walk never started"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Ctrl+Enter on a search hit is still a new tab and still drops an outside
+/// repo pin, so the tree and the open note agree.
+#[gpui::test]
+fn new_tab_open_from_search_drops_the_pin_and_reveals_the_note(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-new-tab");
+    let beta = home.join("notes/projects/beta/beta.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let sync_loads = page.read_with(cx, |page, _| page.sync_tree_loads_for_probe());
+
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| {
+            field.set_value("beta", window, cx);
+            field.focus(window, cx);
+        });
+        page.update(cx, |page, cx| page.run_search_for_probe("beta".into(), cx));
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)) > 0,
+        "the search found the other repo's note"
+    );
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.open_note_path(), Some(beta.clone()));
+        assert_eq!(
+            page.notes_scope_for_probe(),
+            None,
+            "the outside-pin drop reaches the new-tab path too"
+        );
+        assert!(
+            page.tab_paths_for_probe().contains(&beta),
+            "the note opened in a tab"
+        );
+        assert_eq!(
+            page.sync_tree_loads_for_probe(),
+            sync_loads,
+            "dropping the pin for an out-of-scope hit walked in the background"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Dropping the repo pin resets the search scope and reruns an active query:
+/// the chip cannot keep claiming a narrowed scope while the pin is gone.
+#[gpui::test]
+fn dropping_the_pin_resets_the_search_scope_and_reruns(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-unpin");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("beta", window, cx));
+        page.update(cx, |page, cx| page.run_search_for_probe("beta".into(), cx));
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    // narrow the popup to the pinned repo: alpha has no "beta"
+    click(cx, "search-scope-chip");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)),
+        0,
+        "the narrowed search finds nothing in the pinned repo"
+    );
+
+    click(cx, "notes-up-dir");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.notes_scope_for_probe(), None, "the pin is gone");
+    });
+    assert!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)) > 0,
+        "the active search reran for the whole store"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Switching stores leaves every path-keyed list behind: a closed tab from
+/// the old store must not be re-openable in the new one.
+#[gpui::test]
+fn changing_the_store_clears_the_closed_tab_stack(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-store-closed-tabs");
+    let _home = HomeSwap::set(&home);
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: None,
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    open_three_tabs(cx);
+    click(cx, "note-tab-close-1");
+    assert!(
+        !page
+            .read_with(cx, |page, _| page.closed_tabs_for_probe())
+            .is_empty(),
+        "the closed tab is on the reopen stack"
+    );
+
+    click(cx, "rail-settings");
+    let vault = home.join("vault");
+    set_store_path(cx, &page, vault.to_string_lossy().as_ref());
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.store_root_for_probe(), vault);
+        assert!(
+            page.closed_tabs_for_probe().is_empty(),
+            "the old store's closed tab did not follow the switch"
+        );
+        assert!(page.tab_paths_for_probe().is_empty());
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A rename rewrites every path-keyed stack: history still walks to the
+/// renamed note, and Ctrl+Shift+T restores the renamed closed tab instead of
+/// pointing at a path that no longer exists.
+#[gpui::test]
+fn a_rename_rewrites_history_and_the_closed_tab_stack(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-rename-history");
+    let alpha = home.join("notes/projects/alpha");
+    let note = alpha.join("note.md");
+    let task = alpha.join("task.md");
+    let renamed = alpha.join("renamed.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    click(cx, "note-item-task.md");
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe()),
+        vec![task.clone()],
+        "closing the only tab put task.md on the reopen stack"
+    );
+
+    // rename the closed note from its row
+    click_str(cx, "note-actions-task.md");
+    click(cx, "notes-menu-rename");
+    set_prompt(cx, &page, "renamed");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(renamed.is_file());
+    assert!(!task.exists());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe()),
+        vec![renamed.clone()],
+        "the closed tab followed the rename"
+    );
+
+    // history: back to note.md, forward to the renamed note
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(note),
+        "Alt+Left still reaches the note before the renamed one"
+    );
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(renamed.clone()),
+        "Alt+Right reaches the renamed note, not the old path"
+    );
+
+    // and the closed-tab stack opens the renamed note
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(renamed),
+        "Ctrl+Shift+T restored the renamed note"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.closed_tabs_for_probe())
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The full results list keeps the arrow-key selection in view instead of
+/// moving it below the viewport.
+#[gpui::test]
+fn search_results_arrows_scroll_the_selected_row_into_view(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-scroll");
+    let alpha = home.join("notes/projects/alpha");
+    for index in 0..24 {
+        std::fs::write(
+            alpha.join(format!("bulk-{index:02}.md")),
+            format!("# Bulk {index}\n\ncommon body\n"),
+        )
+        .unwrap();
+    }
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("common", window, cx));
+        page.update(cx, |page, cx| {
+            page.run_search_for_probe("common".into(), cx)
+        });
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        cx.read_entity(&page, |page, app| page.search_hit_count(app)) >= 20,
+        "the fixture fills the results list past its height"
+    );
+
+    click(cx, "notes-search-all");
+    assert!(bounds(cx, "search-results-card").is_some());
+    for _ in 0..20 {
+        cx.simulate_keystrokes("down");
+    }
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        page.read_with(cx, |page, _| page.search_selected_for_probe()),
+        20
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.search_scroll_offset_for_probe())
+            .y
+            < px(0.),
+        "the list scrolled to keep the selected row in view"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The popup hangs under the search field but stays up when the caret moves
+/// to the editor; Escape from the editor clears it too.
+#[gpui::test]
+fn escape_from_the_editor_clears_the_search_popup(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-search-escape");
+    let note = home.join("notes/projects/alpha/note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.update(|window, cx| {
+        let field = page.read(cx).search_handle().clone();
+        field.update(cx, |field, cx| field.set_value("note", window, cx));
+        page.update(cx, |page, cx| page.run_search_for_probe("note".into(), cx));
+        drop(window.draw(cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-search-popup").is_some(),
+        "the popup is up"
+    );
+
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-search-popup").is_none(),
+        "Escape in the editor clears the popup"
+    );
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.search_handle().read(cx).value().as_ref(), "");
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Leaving a repo pin is a store walk, but not on the click's frame: the
+/// opening frame reads synchronously once, and every later scope move uses the
+/// background executor.
+#[gpui::test]
+fn a_scope_change_walks_the_tree_off_the_frame(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-scope-walk");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let opening_loads = page.read_with(cx, |page, _| page.sync_tree_loads_for_probe());
+    assert!(
+        opening_loads >= 1,
+        "the opening frame read the tree once synchronously"
+    );
+
+    click(cx, "notes-up-dir");
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, _| page.sync_tree_loads_for_probe()),
+        opening_loads,
+        "the scope change walked in the background, not on the frame's thread"
+    );
+    assert!(
+        bounds(cx, "note-item-projects").is_some(),
+        "the background walk still landed the store root"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

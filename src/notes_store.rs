@@ -521,25 +521,14 @@ pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(repo_notes_root.to_path_buf());
     let mut visited = 0usize;
-    // the budget is counted the way the kit counts it: the walk stops as soon
-    // as it *has* `SEARCH_FILE_CAP` notes, so a store holding notes past that
-    // budget is capped whether or not a further one was ever visited. Asking
-    // the queue instead (keeping on while notes remain unread) missed exactly
-    // the store that was one file over: 2000 of 2001 were read, and the head
-    // said the answer was whole.
+    // The cap is reported only when an *unread* markdown note proves something
+    // was hidden: a store with exactly `SEARCH_FILE_CAP` notes plus an empty
+    // folder was read whole, so reaching the budget alone is not a cap.
     'walk: while let Some(current) = queue.pop_front() {
-        if visited >= SEARCH_FILE_CAP {
-            report.capped = true;
-            break;
-        }
         let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
         for entry in entries.flatten() {
-            if visited >= SEARCH_FILE_CAP {
-                report.capped = true;
-                break 'walk;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => {
@@ -550,6 +539,10 @@ pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
                     }
                 }
                 Ok(_) if name.to_lowercase().ends_with(".md") => {
+                    if visited >= SEARCH_FILE_CAP {
+                        report.capped = true;
+                        break 'walk;
+                    }
                     visited += 1;
                     let path = entry.path();
                     // the kit's order: a name match is a hit on its own, and
@@ -571,8 +564,7 @@ pub fn search_report(repo_notes_root: &Path, term: &str) -> SearchReport {
                         });
                         continue;
                     }
-                    if entry
-                        .metadata()
+                    if std::fs::metadata(&path)
                         .is_ok_and(|meta| meta.len() > SEARCH_CONTENT_CAP_BYTES)
                     {
                         report.capped = true;
@@ -652,16 +644,13 @@ fn read_excerpt_for(path: &Path, term: &str) -> Option<String> {
 /// stops.
 pub(crate) fn ensure_under_root(root: &Path, target: &Path) -> anyhow::Result<()> {
     let canonical_root = root.canonicalize();
-    let canonical_target = target.canonicalize();
-    // Only the branch that had to fall back to the lexical path needs the
-    // reduction guard: a path that canonicalized has no `.` or `..` left.
-    if canonical_target.is_err() && has_traversal(target) {
-        return Err(anyhow::anyhow!(
-            "the path names a parent or current directory, which cannot be contained"
-        ));
-    }
+    // Resolve the deepest part of `target` that exists, so a not-yet-created
+    // child of a symlinked store root still compares against the *resolved*
+    // root, and a symlinked folder inside the store that points out resolves
+    // to where a write would actually land.
+    let canonical_target = resolve_for_containment(target)?;
     let root = plain_path(canonical_root.unwrap_or_else(|_| root.to_path_buf()));
-    let target = plain_path(canonical_target.unwrap_or_else(|_| target.to_path_buf()));
+    let target = plain_path(canonical_target);
     let contained = if cfg!(windows) {
         let fold = |p: &Path| -> Vec<String> {
             p.components()
@@ -676,6 +665,49 @@ pub(crate) fn ensure_under_root(root: &Path, target: &Path) -> anyhow::Result<()
         Ok(())
     } else {
         Err(anyhow::anyhow!("the path escapes the notes store"))
+    }
+}
+
+/// What `target` resolves to for a containment check.
+///
+/// An existing target canonicalizes whole. A missing target resolves its
+/// deepest existing ancestor and appends the remaining components: that is
+/// the path a create would really write through a symlinked folder. A `..`
+/// or `.` in the unresolved tail cannot be trusted — only canonicalization
+/// can prove where it lands — so it is refused. Without any resolvable
+/// ancestor the lexical path stands, and the comparison against the absolute
+/// root refuses it (a relative target is never inside an absolute store).
+fn resolve_for_containment(target: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(canonical) = target.canonicalize() {
+        return Ok(canonical);
+    }
+    if has_traversal(target) {
+        return Err(anyhow::anyhow!(
+            "the path names a parent or current directory, which cannot be contained"
+        ));
+    }
+    if target.is_relative() {
+        return Ok(target.to_path_buf());
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = target.to_path_buf();
+    loop {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        } else {
+            return Ok(target.to_path_buf());
+        }
+        let Some(parent) = cursor.parent() else {
+            return Ok(target.to_path_buf());
+        };
+        if let Ok(canonical) = parent.canonicalize() {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        cursor = parent.to_path_buf();
     }
 }
 
@@ -1018,6 +1050,10 @@ mod tests {
         for index in 0..SEARCH_FILE_CAP {
             std::fs::write(root.join(format!("n{index:04}.md")), "plain\n").unwrap();
         }
+        // a folder that holds no note must not turn "read every note" into
+        // "something was hidden": reaching the budget is only a cap when an
+        // unread markdown file is actually there
+        std::fs::create_dir_all(root.join("empty-folder")).unwrap();
         let exact = search_report(&root, "needle");
         assert!(
             !exact.capped,
@@ -1037,6 +1073,42 @@ mod tests {
             over.hits.len()
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A symlink named `.md` must not bypass the content cap: the link's own
+    /// metadata is tiny, while reading through it reaches an oversized file.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_note_does_not_bypass_the_content_cap() {
+        use std::os::unix::fs::symlink;
+
+        let root = scratch("warp-notes-search-symlink-cap");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "warp-notes-symlink-target-{}.md",
+            std::process::id()
+        ));
+        let mut body = String::from("needle\n");
+        body.push_str(&"x".repeat(2 * 1024 * 1024));
+        std::fs::write(&outside, body).unwrap();
+        symlink(&outside, root.join("linked.md")).unwrap();
+
+        let report = search_report(&root, "needle");
+        assert!(report.capped, "the followed size exceeds the content cap");
+        assert!(
+            report
+                .hits
+                .iter()
+                .all(|hit| hit.path.file_name() != Some(std::ffi::OsStr::new("linked.md"))),
+            "the oversized target is not read for a match"
+        );
+        let scan = crate::tags::scan_scope(&root);
+        assert!(scan.capped, "the tag scan applies the same cap");
+        assert!(scan.by_path.is_empty());
+
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1143,6 +1215,44 @@ mod tests {
         let inside = root.join("not-yet-created");
         assert!(inside.canonicalize().is_err());
         ensure_under_root(&root, &inside).expect("a new child of the store is contained");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A store root that is itself a symlink still contains its
+    /// not-yet-existing children, and a symlinked folder inside the store
+    /// cannot carry a create out of it.
+    #[cfg(unix)]
+    #[test]
+    fn containment_follows_a_symlinked_root_and_refuses_a_symlinked_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("dt-notes-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let real = tmp.join("real-store");
+        std::fs::create_dir_all(&real).unwrap();
+        let linked_root = tmp.join("notes");
+        symlink(&real, &linked_root).unwrap();
+
+        let created = create_note(&linked_root, &linked_root.join("new-folder"), "note").unwrap();
+        assert_eq!(created, linked_root.join("new-folder/note.md"));
+        assert!(real.join("new-folder/note.md").is_file());
+
+        std::fs::write(real.join("alpha.md"), "alpha").unwrap();
+        let renamed = rename_entry(&linked_root, &linked_root.join("alpha.md"), "Beta").unwrap();
+        assert_eq!(renamed, linked_root.join("Beta.md"));
+        assert!(real.join("Beta.md").is_file());
+
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, real.join("escape")).unwrap();
+        let error = ensure_under_root(&linked_root, &linked_root.join("escape/new/note.md"))
+            .expect_err("a symlinked folder must not write outside the store");
+        assert!(error.to_string().contains("escapes"), "{error}");
+        let error = create_note(&linked_root, &linked_root.join("escape/new"), "note")
+            .expect_err("the create must fail before touching the outside folder");
+        assert!(error.to_string().contains("escapes"), "{error}");
+        assert!(!outside.join("new").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

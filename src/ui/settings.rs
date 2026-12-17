@@ -315,7 +315,7 @@ impl NotesPage {
             "switch-reduce-motion",
             "Reduce motion",
             "settings-row-Reduce motion",
-            "Turns off transitions and keeps spinners still. Busy labels stay",
+            "Turns off transitions and keeps spinners still. Busy labels stay visible.",
             reduced,
             false,
             cx.listener(|this, _on: &bool, _window, cx| {

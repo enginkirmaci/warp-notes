@@ -62,7 +62,7 @@ impl NotesPage {
                 key: "search".into(),
                 title: "Searching".into(),
                 detail: Some(
-                    if self.search_all_notes {
+                    if self.search_covers_all_notes() {
                         "Every note in the store"
                     } else {
                         "This repository's notes"
@@ -271,6 +271,12 @@ impl NotesPage {
                                 // next launch without a --repo pin reopens
                                 this.prefs.notes_scope = None;
                                 this.remember_expanded();
+                                // leave the repo scope without reading the
+                                // whole store on the click's frame
+                                this.tree_loaded_for = None;
+                                let scope = this.notes_root();
+                                this.refresh_tree(&scope, cx);
+                                this.reset_search_scope_after_pin_drop(cx);
                                 cx.notify();
                             }),
                         ))
@@ -334,12 +340,15 @@ impl NotesPage {
                                                     .saturating_sub(1);
                                                 this.search_selected =
                                                     (this.search_selected + 1).min(last);
+                                                this.search_scroll
+                                                    .scroll_to_item(this.search_selected);
                                                 cx.notify();
                                             }
                                         }
                                         "up" => {
                                             this.search_selected =
                                                 this.search_selected.saturating_sub(1);
+                                            this.search_scroll.scroll_to_item(this.search_selected);
                                             cx.notify();
                                         }
                                         "enter" => {
@@ -361,12 +370,7 @@ impl NotesPage {
                                     }
                                     cx.stop_propagation();
                                 } else if event.keystroke.key == "escape" {
-                                    this.search.update(cx, |field, cx| {
-                                        field.set_value(String::new(), window, cx)
-                                    });
-                                    this.search_hits.clear();
-                                    this.search_selected = 0;
-                                    cx.notify();
+                                    this.clear_search(window, cx);
                                     cx.stop_propagation();
                                 } else if event.keystroke.key == "down" {
                                     if !this.search_hits.is_empty() {
@@ -457,7 +461,7 @@ impl NotesPage {
                                 "Show list"
                             },
                             SHOW_TOOLTIPS,
-                            cx.listener(|this, _, _, cx| this.toggle_list(cx)),
+                            cx.listener(|this, _, window, cx| this.toggle_list(window, cx)),
                         ))
                     })
                     // the running jobs, stated at the window level: spinner

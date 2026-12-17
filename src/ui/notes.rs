@@ -233,6 +233,13 @@ pub struct NotesPage {
     /// `O(notes)` allocations per frame, and `O(pins × notes)` while a tag
     /// filter is on.
     note_membership: Arc<HashSet<PathBuf>>,
+    /// The filtered tree's note items by path, built beside the membership
+    /// set: the pinned rows draw from this map instead of searching the tree
+    /// for each row on every frame.
+    note_items: Arc<HashMap<PathBuf, Arc<notes_core::NotesTreeItem>>>,
+    /// The pins as absolute store paths, rebuilt when the list moves or the
+    /// store changes so a row's star reads a set lookup, not a scan.
+    pinned_set: Arc<HashSet<PathBuf>>,
     /// How many times `note_membership` was rebuilt. This is instrumentation
     /// for the headless probe (an integration test builds this crate without
     /// `cfg(test)`, so a test-only field would not exist there): the probe
@@ -263,6 +270,16 @@ pub struct NotesPage {
     /// every install, every chip press and every scan that lands.
     filtered_tree: Arc<Vec<Arc<notes_core::NotesTreeItem>>>,
     tree_loaded_for: Option<PathBuf>,
+    /// The first tree load is synchronous so the opening frame already has
+    /// rows; after that a scope change walks on the background executor.
+    tree_ever_loaded: bool,
+    /// The (root, generation) of a tree walk in flight. `reload_tree` checks
+    /// it before starting another for the same root, so a scope change does
+    /// not pay a synchronous walk plus a duplicate background one.
+    tree_walk_pending: Option<(PathBuf, u32)>,
+    /// How many tree reads ran on the frame's own thread. The opening frame
+    /// does one; a scope change must walk in the background instead.
+    sync_tree_loads: usize,
     /// Bumped by every activation/titlebar refresh, so only the last walk's
     /// answer is installed and a scope change meanwhile drops the older one.
     refresh_generation: u32,
@@ -449,6 +466,9 @@ pub struct NotesPage {
     /// The typed list's scroll handle: the card keeps the selection's row in
     /// view, so a match past the twelfth is reachable by keyboard alone.
     palette_scroll: UniformListScrollHandle,
+    /// Full search results list scroll, so the arrow keys keep the selected
+    /// row in view.
+    search_scroll: ScrollHandle,
     /// The transient toast: save/create/delete outcomes, bottom right.
     notice: Option<Notice>,
     /// The next toast's sequence number.
@@ -510,6 +530,10 @@ impl NotesPage {
         } else {
             std::path::absolute(&store_root).unwrap_or(store_root)
         };
+        // Whether the store existed before this launch created it decides if
+        // it may be remembered: a typo in a shortcut must not create a folder
+        // and then repoint every later bare launch at it.
+        let store_existed = store_root.is_dir();
         let _ = std::fs::create_dir_all(&store_root);
         // `--store` wins for this window, and is remembered for the next bare
         // launch too: Warp Station passes its own notes_store_path on every
@@ -519,7 +543,7 @@ impl NotesPage {
         // that exists is remembered — a typo in a shortcut must not silently
         // repoint every later launch.
         if launched_store.is_some()
-            && store_root.is_dir()
+            && store_existed
             && prefs.store_path.as_deref() != Some(store_root.to_string_lossy().as_ref())
         {
             prefs.store_path = Some(store_root.display().to_string());
@@ -726,6 +750,8 @@ impl NotesPage {
             settings_scroll: ScrollHandle::default(),
             tree: Arc::new(Vec::new()),
             note_membership: Arc::new(HashSet::new()),
+            note_items: Arc::new(HashMap::new()),
+            pinned_set: Arc::new(HashSet::new()),
             note_membership_builds: 0,
             folder_counts: Arc::new(HashMap::new()),
             note_count: 0,
@@ -734,6 +760,9 @@ impl NotesPage {
             tag_filter: None,
             filtered_tree: Arc::new(Vec::new()),
             tree_loaded_for: None,
+            tree_ever_loaded: false,
+            tree_walk_pending: None,
+            sync_tree_loads: 0,
             refresh_generation: 0,
             note_names_stale: true,
             link_rewrite_generation: 0,
@@ -812,6 +841,7 @@ impl NotesPage {
             palette_items: Vec::new(),
             palette_selected: 0,
             palette_scroll: UniformListScrollHandle::default(),
+            search_scroll: ScrollHandle::default(),
             notice: None,
             notice_seq: 0,
             window_focused: None,
@@ -832,6 +862,7 @@ impl NotesPage {
         if page.prefs.recent != recent_before || page.prefs.pinned != pinned_before {
             page.prefs.save();
         }
+        page.rebuild_pinned_set();
         // --note: the requested note opens right away, tree expanded to it.
         // Contained like every other store path — a stray --note must not
         // reach (or on save, overwrite) a file outside the store.
@@ -1032,7 +1063,8 @@ impl Render for NotesPage {
                     && (event.keystroke.key_char.as_deref() == Some("?")
                         || key == "?"
                         || (key == "/" && (modifiers.shift || control)));
-                if help_key && (control || !in_field) {
+                let overlay = this.overlay_owns_screen();
+                if help_key && (control || !in_field) && (!overlay || this.shortcut_open) {
                     if this.shortcut_open {
                         this.close_shortcuts(window, cx);
                     } else {
@@ -1051,6 +1083,16 @@ impl Render for NotesPage {
                     cx.stop_propagation();
                     return;
                 }
+                // A card or menu above the page owns the screen: its own
+                // handler saw the key first, and an unhandled chord must not
+                // run behind it. Escape is the one fallback the root answers.
+                if overlay {
+                    if key == "escape" {
+                        this.close_top_overlay(window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if control && event.keystroke.key == "s" {
                     this.save_current(cx);
                     cx.stop_propagation();
@@ -1058,7 +1100,7 @@ impl Render for NotesPage {
                     this.open_create_form(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "\\" {
-                    this.toggle_list(cx);
+                    this.toggle_list(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "k" {
                     // the design's Ctrl+K: the title bar's search field.
@@ -1081,9 +1123,9 @@ impl Render for NotesPage {
                     cx.stop_propagation();
                 } else if control && event.keystroke.modifiers.shift && event.keystroke.key == "e" {
                     // the way back from the editor lands on the list that is
-                    // drawn, not on the tree the Pinned scope replaced
-                    let focus = this.list_focus().clone();
-                    window.focus(&focus, cx);
+                    // drawn, not on the tree the Pinned scope replaced — and
+                    // reveals the list rather than focusing a hidden pane
+                    this.focus_list(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.modifiers.shift && event.keystroke.key == "b" {
                     this.toggle_context_panel(cx);
@@ -1151,6 +1193,7 @@ impl Render for NotesPage {
                             Section::Settings => Section::Notes,
                             Section::Notes | Section::About => Section::Settings,
                         },
+                        window,
                         cx,
                     );
                     cx.stop_propagation();
@@ -1198,6 +1241,14 @@ impl Render for NotesPage {
                     this.running_open = false;
                     cx.notify();
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape"
+                    && !this.search.read(cx).value().trim().is_empty()
+                {
+                    // The results popup hangs under the search field and stays
+                    // visible when the caret moves to the editor; Escape from
+                    // there clears it like the field's own Escape does.
+                    this.clear_search(window, cx);
+                    cx.stop_propagation();
                 }
             }))
             // the keybinding path: the action fires even where a focused
@@ -1235,7 +1286,12 @@ impl Render for NotesPage {
         if let Some(panel) = self.render_running_panel() {
             root = root.child(panel);
         }
-        if let Some(toasts) = self.render_toasts(cx) {
+        // A toast belongs above every modal card's scrim, but under a popover
+        // menu: a bottom-right toast must never cover the menu item the user
+        // is clicking. When a card is up it is painted at the end of the
+        // root instead; otherwise the original layer stays where it was.
+        let modal_layer = self.overlay_owns_screen();
+        if !modal_layer && let Some(toasts) = self.render_toasts(cx) {
             root = root.child(toasts);
         }
         if let Some(menu) = self.row_menu.clone() {
@@ -1292,6 +1348,12 @@ impl Render for NotesPage {
                     cx.notify();
                 }),
             ));
+        }
+        // With a card up, the toast layer paints after it: an error raised
+        // from a dialog that stays open must show above its scrim, and its
+        // Undo stays clickable instead of sitting under an occluding card.
+        if modal_layer && let Some(toasts) = self.render_toasts(cx) {
+            root = root.child(toasts);
         }
         root
     }

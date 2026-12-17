@@ -141,8 +141,7 @@ pub fn scan(scope: &Path, cap: usize) -> TagScan {
                     }
                     visited += 1;
                     let path = entry.path();
-                    if entry
-                        .metadata()
+                    if std::fs::metadata(&path)
                         .is_ok_and(|meta| meta.len() > SEARCH_CONTENT_CAP_BYTES)
                     {
                         scan.capped = true;

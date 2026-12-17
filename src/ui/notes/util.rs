@@ -46,6 +46,21 @@ pub(super) fn collect_note_paths(items: &[Arc<notes_core::NotesTreeItem>], out: 
     }
 }
 
+/// Collects every note item in the drawn tree keyed by its path — one walk
+/// per install, so the pinned rows are map lookups per frame.
+pub(super) fn collect_note_items(
+    items: &[Arc<notes_core::NotesTreeItem>],
+    out: &mut HashMap<PathBuf, Arc<notes_core::NotesTreeItem>>,
+) {
+    for item in items {
+        if item.is_folder {
+            collect_note_items(&item.children, out);
+        } else {
+            out.insert(item.full_path.clone(), item.clone());
+        }
+    }
+}
+
 /// Every folder's note count, at any depth, in one pass. The band that prints
 /// it is drawn per frame and the recursive count it used to run is the length
 /// of the folder — a 2000-note tree paid that per visible band.
@@ -486,18 +501,48 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_note_anywhere_with_mode(path, false, window, cx);
+    }
+
+    /// The new-tab form of [`Self::open_note_anywhere`]: quick open's and the
+    /// search hit's Ctrl+Enter still drop an outside pin and reveal the note in
+    /// the tree, exactly like a single open does.
+    pub(super) fn open_note_anywhere_in_new_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_note_anywhere_with_mode(path, true, window, cx);
+    }
+
+    fn open_note_anywhere_with_mode(
+        &mut self,
+        path: PathBuf,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let outside_scope = !path.starts_with(self.notes_root());
         if outside_scope {
             self.notes_scope = None;
             self.prefs.notes_scope = None;
             self.prefs.save();
             self.tree_loaded_for = None;
+            // "this repo" no longer names a scope: the chip and an active
+            // search must move to the whole store, not keep the old pin's
+            // label and hits
+            self.reset_search_scope_after_pin_drop(cx);
         }
         let scope = self.notes_root();
         self.refresh_tree(&scope, cx);
         self.expand_to(&path);
         self.remember_expanded();
-        self.open_note(path, window, cx);
+        if new_tab {
+            self.open_note_new_tab(path, window, cx);
+        } else {
+            self.open_note(path, window, cx);
+        }
     }
 
     /// The sidebar search: the walk reads up to 2000 note files, so it is
@@ -507,8 +552,18 @@ impl NotesPage {
     /// ASCII (the lowercase copy keeps every byte offset in place), and the
     /// first one selected in the editor.
     pub(super) fn run_find(&mut self, term: String, cx: &mut Context<Self>) {
+        self.refresh_find_hits(term, true, cx);
+    }
+
+    /// Recomputes the matches against the document. `select` is true for an
+    /// explicit query change (the first match becomes the selection); a
+    /// document edit only refreshes the ranges and the count, leaving the
+    /// caret where the user is typing.
+    fn refresh_find_hits(&mut self, term: String, select: bool, cx: &mut Context<Self>) {
         self.find_hits.clear();
-        self.find_index = 0;
+        if select {
+            self.find_index = 0;
+        }
         let text = self.editor.read(cx).value();
         let term = term.trim().to_string();
         if !term.is_empty() && self.open_note.is_some() {
@@ -528,7 +583,13 @@ impl NotesPage {
         // belong to: the frame compares both before trusting the ranges
         self.find_revision = Some(self.editor.read(cx).revision());
         self.find_note = self.open_note.clone();
-        self.select_find_hit(cx);
+        if select {
+            self.select_find_hit(cx);
+        } else if self.find_hits.is_empty() {
+            self.find_index = 0;
+        } else {
+            self.find_index = self.find_index.min(self.find_hits.len() - 1);
+        }
         cx.notify();
     }
 
@@ -560,11 +621,11 @@ impl NotesPage {
             self.find_revision = Some(revision);
             self.find_note = note;
             let term = self.find.read(cx).value().to_string();
-            self.run_find(term, cx);
+            self.refresh_find_hits(term, false, cx);
             return;
         }
         let term = self.find.read(cx).value().to_string();
-        self.run_find(term, cx);
+        self.refresh_find_hits(term, false, cx);
     }
 
     /// Puts the editor's selection on the current match, so the note shows

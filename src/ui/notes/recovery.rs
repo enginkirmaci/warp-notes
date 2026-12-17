@@ -41,30 +41,43 @@ impl NotesPage {
         self.sync_active_tab();
     }
 
-    /// Drops every buffer under `path` (the entry itself included), after
-    /// writing each one's text to a recovery copy. Used when the entry is
+    /// Parks every buffer under `path` (the entry itself included) and hands
+    /// back the paths that now have a recovery copy. Used when the entry is
     /// about to leave the store — the Trash moves it, and whatever is in
     /// `dirty` is then the only copy of that text.
     ///
-    /// The open note is handled by the caller (it is written, or parked as a
-    /// conflict, before the Trash); a buffer that is still in `dirty` is a
-    /// parked one, and parking it is the only honest answer: the note it
-    /// belonged to is leaving the store, so a write would recreate a file the
-    /// user just deleted. No buffer may leave `dirty` without a recovery copy
-    /// on disk — that is the whole reason this is one function rather than a
-    /// `retain` at the call site.
-    pub(super) fn park_scope(&mut self, path: &Path) {
+    /// The caller removes the buffers from `dirty` only after the Trash
+    /// succeeded (`drop_parked`), and must not move the entry when this
+    /// returns an error: a buffer whose only copy could not be written must
+    /// stay in memory, never be dropped from `dirty` because the write was
+    /// attempted. The open note is handled by the caller (it is written, or
+    /// parked as a conflict, before the Trash); a buffer that is still in
+    /// `dirty` is a parked one, and parking it is the only honest answer: the
+    /// note it belonged to is leaving the store, so a write would recreate a
+    /// file the user just deleted.
+    pub(super) fn park_scope(&mut self, path: &Path) -> Result<Vec<PathBuf>, String> {
         let scoped: Vec<(PathBuf, String)> = self
             .dirty
             .iter()
             .filter(|(entry, _)| *entry == path || entry.starts_with(path))
             .map(|(entry, text)| (entry.clone(), text.clone()))
             .collect();
-        for (entry, text) in scoped {
-            Self::park_recovery(&entry, &text);
-            self.dirty.remove(&entry);
-            self.conflicts.remove(&entry);
-            if self.open_note.as_ref() == Some(&entry) {
+        let mut parked = Vec::with_capacity(scoped.len());
+        for (entry, text) in &scoped {
+            Self::park_recovery(entry, text)?;
+            parked.push(entry.clone());
+        }
+        Ok(parked)
+    }
+
+    /// Drops the buffers a successful [`Self::park_scope`] copied. Called only
+    /// after the Trash move succeeded, so a failed move leaves the editor and
+    /// its parked buffers exactly where they were.
+    pub(super) fn drop_parked(&mut self, parked: &[PathBuf]) {
+        for entry in parked {
+            self.dirty.remove(entry);
+            self.conflicts.remove(entry);
+            if self.open_note.as_ref() == Some(entry) {
                 self.conflict = false;
             }
         }
@@ -91,19 +104,30 @@ impl NotesPage {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "note.md".into());
+        let name = bounded_recovery_name(&name);
         let rand = notes_core::paste_rand16();
         dir.join(format!("{stamp}-{rand:04x}-{name}"))
     }
 
-    pub(super) fn park_recovery(path: &Path, text: &str) {
+    pub(super) fn park_recovery(path: &Path, text: &str) -> Result<PathBuf, String> {
         let target = Self::recovery_path(path);
         match notes_core::write_note(&target, text) {
-            Ok(()) => tracing::warn!(
-                "kept the conflicted buffer for {} at {}",
-                path.display(),
-                target.display()
-            ),
-            Err(err) => tracing::warn!("could not keep a recovery copy: {err}"),
+            Ok(()) => {
+                tracing::warn!(
+                    "kept the conflicted buffer for {} at {}",
+                    path.display(),
+                    target.display()
+                );
+                Ok(target)
+            }
+            Err(err) => {
+                let message = format!(
+                    "could not keep a recovery copy of {}: {err}",
+                    path.display()
+                );
+                tracing::warn!("{message}");
+                Err(message)
+            }
         }
     }
 
@@ -529,5 +553,47 @@ impl NotesPage {
             )
             .child(card)
             .into_any_element()
+    }
+}
+
+/// The note-name part of a recovery file name, bounded so `<stamp>-<rand>-`
+/// plus the name stays within the 255-byte file-name limit. A note whose own
+/// name is near the limit would otherwise make the recovery write fail with
+/// ENAMETOOLONG, losing the buffer it was meant to save.
+fn bounded_recovery_name(name: &str) -> String {
+    // `<stamp>` is 15 bytes, plus `-`, 4 hex digits and `-`: 21 bytes.
+    const PREFIX_BYTES: usize = 21;
+    const NAME_MAX: usize = 255;
+    let room = NAME_MAX - PREFIX_BYTES;
+    if name.len() <= room {
+        return name.to_string();
+    }
+    let mut end = room;
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_note_name_still_fits_a_recovery_file_name() {
+        let long = format!("{}.md", "a".repeat(240));
+        let bounded = bounded_recovery_name(&long);
+        assert_eq!(bounded.len(), 234);
+        assert!(long.starts_with(&bounded));
+        assert!(!bounded.is_empty());
+    }
+
+    #[test]
+    fn a_multibyte_name_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(200);
+        let bounded = bounded_recovery_name(&long);
+        assert!(bounded.len() <= 234);
+        assert!(long.starts_with(&bounded));
+        assert!(bounded.chars().all(|c| c == 'é'));
     }
 }

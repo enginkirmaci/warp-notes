@@ -26,10 +26,32 @@ pub(super) fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// The path an Undo should open after `restore_entry` returned `restored`.
+///
+/// A file restores to itself; a folder may have gained a ` (restored)` suffix
+/// to keep a collision's both sides. The old path is never reopened: a live
+/// note may have taken it while the entry sat in the Trash, and the user asked
+/// for the restored one. A child of the trashed folder maps to the same
+/// relative child under the restored folder.
+fn restored_reopen_target(
+    old_entry: &Path,
+    restored: &Path,
+    reopen: Option<&Path>,
+) -> Option<PathBuf> {
+    let reopen = reopen?;
+    let target = match reopen.strip_prefix(old_entry) {
+        Ok(relative) if !relative.as_os_str().is_empty() => restored.join(relative),
+        _ => restored.to_path_buf(),
+    };
+    target.is_file().then_some(target)
+}
+
 impl NotesPage {
     /// Moves a note or folder to Trash. The open buffer (or a buffer inside a
-    /// trashed folder) is written or parked as a recovery copy first; a Trash
-    /// failure leaves the editor exactly where it was.
+    /// trashed folder) is written or parked as a recovery copy first; every
+    /// other parked buffer under the path is parked before the move too. A
+    /// failure to park aborts before the Trash touches the store, and a failed
+    /// Trash leaves the editor and its parked buffers exactly where they were.
     pub(super) fn trash_path(
         &mut self,
         path: PathBuf,
@@ -44,8 +66,12 @@ impl NotesPage {
             .is_some_and(|open| open == &path || open.starts_with(&path));
         if affected && let Some(open) = open_before.clone() {
             let text = self.editor.read(cx).value().to_string();
-            if self.conflict || self.conflicts.contains(&open) {
-                Self::park_recovery(&open, &text);
+            if self.conflict || self.conflicts.contains(&open) || self.dirty.contains_key(&open) {
+                // The buffer is already parked (a conflict, or a failed save).
+                // The latest editor text is the one the recovery copy must
+                // carry, so replace the entry; `park_scope` copies it with the
+                // rest of the scope before the Trash moves the note.
+                self.dirty.insert(open, text);
             } else if text != self.saved_text {
                 match Self::write_checked(&open, &text, self.saved_meta) {
                     Ok(true) => {
@@ -53,25 +79,45 @@ impl NotesPage {
                         self.saved_meta = notes_core::note_meta(&open);
                         self.dirty.remove(&open);
                     }
-                    Ok(false) => Self::park_recovery(&open, &text),
+                    Ok(false) => {
+                        if let Err(err) = Self::park_recovery(&open, &text) {
+                            self.notice(cx, NoticeKind::Error, &format!("Trash cancelled: {err}"));
+                            cx.notify();
+                            return;
+                        }
+                    }
                     Err(err) => {
-                        Self::park_recovery(&open, &text);
                         tracing::warn!("could not save {} before Trash: {err}", open.display());
+                        if let Err(park_err) = Self::park_recovery(&open, &text) {
+                            self.notice(
+                                cx,
+                                NoticeKind::Error,
+                                &format!("Trash cancelled: {park_err}"),
+                            );
+                            cx.notify();
+                            return;
+                        }
                     }
                 }
             }
         }
+        // Every buffer that would lose its only disk copy when the entry moves
+        // is parked first. A failure aborts the Trash: moving the note without
+        // its text is the data loss this ordering exists to prevent.
+        let parked = match self.park_scope(&path) {
+            Ok(parked) => parked,
+            Err(err) => {
+                self.notice(cx, NoticeKind::Error, &format!("Trash cancelled: {err}"));
+                cx.notify();
+                return;
+            }
+        };
         match crate::trash::trash_entry(&self.store_root, &path) {
             Ok(entry) => {
-                // A buffer that is not the open one has no other way out:
-                // `dirty` holds notes parked by a conflict or a failed save,
-                // the Trash just took their only disk copy, and no recovery
-                // file exists for them yet. `park_scope` writes every one of
-                // them and only then drops them, so no buffer can leave
-                // `dirty` without a copy on disk. It sits before the retains
-                // below — and on the success path only, so a Trash that
-                // failed still leaves the editor exactly where it was.
-                self.park_scope(&path);
+                // The recovery copies landed and the entry is in the Trash:
+                // the buffers that were parked no longer have a note to wait
+                // for. On a failed move they stay in `dirty` (and in memory).
+                self.drop_parked(&parked);
                 let removed_active = affected
                     || self
                         .open_tabs
@@ -114,6 +160,7 @@ impl NotesPage {
                 self.prefs.pinned.retain(|entry| !under(entry));
                 self.prefs.recent.retain(|entry| !under(entry));
                 self.prefs.save();
+                self.rebuild_pinned_set();
                 self.remember_expanded();
                 self.refresh_tree(&scope, cx);
                 self.notice_with_action(
@@ -141,10 +188,17 @@ impl NotesPage {
         match crate::trash::restore_entry(&self.store_root, &entry) {
             Ok(path) => {
                 self.reveal_restored(&path, window, cx);
-                if let Some(open) = reopen
-                    && open.is_file()
-                {
-                    self.open_note(open, window, cx);
+                // The old path may now be a different live note (the collision
+                // that gave the restored copy its suffix), or the restored
+                // folder may carry ` (restored)`, so the child to reopen is
+                // mapped under the restored root, never the old path.
+                let old_entry = self.store_root.join(&entry.path);
+                if let Some(target) = restored_reopen_target(&old_entry, &path, reopen.as_deref()) {
+                    if target != path {
+                        self.expand_to(&target);
+                        self.remember_expanded();
+                    }
+                    self.open_note(target, window, cx);
                 }
                 self.notice(cx, NoticeKind::Info, "restored from Trash");
             }
@@ -183,6 +237,7 @@ impl NotesPage {
             self.prefs.notes_scope = None;
             self.prefs.save();
             self.tree_loaded_for = None;
+            self.reset_search_scope_after_pin_drop(cx);
         }
         let scope = self.notes_root();
         self.refresh_tree(&scope, cx);

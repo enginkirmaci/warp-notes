@@ -784,6 +784,50 @@ impl NotesPage {
         window.focus(&self.page_focus, cx);
     }
 
+    /// Whether a modal card above the page currently owns the screen. A
+    /// modal's own handler gets the first chance at every key; the page root
+    /// must not run a global chord behind it (which would move the focus off
+    /// the card and leave it open with no keyboard way out). Menus are
+    /// deliberately not included: they do not take focus, and the tab strip's
+    /// chords still work over a menu.
+    pub(super) fn overlay_owns_screen(&self) -> bool {
+        self.prompt.is_some()
+            || self.folder_picker.is_some()
+            || self.palette_open
+            || self.trash_open
+            || self.recovery_open
+            || self.search_results_open
+            || self.shortcut_open
+            || self.about_license_open
+    }
+
+    /// The fallback Escape for a card that reached the page root instead of
+    /// its own handler: close the topmost overlay in draw order, so one press
+    /// never closes two cards or runs a page action behind them.
+    pub(super) fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_license_open {
+            self.about_license_open = false;
+            self.restore_focus(window, cx);
+            cx.notify();
+        } else if self.search_results_open {
+            self.close_search_results(window, cx);
+        } else if self.palette_open {
+            self.close_palette(window, cx);
+        } else if self.shortcut_open {
+            self.close_shortcuts(window, cx);
+        } else if self.recovery_open {
+            self.close_recovery_card(window, cx);
+        } else if self.trash_open {
+            self.close_trash_dialog(window, cx);
+        } else if self.folder_picker.is_some() {
+            self.close_folder_picker(window, cx);
+        } else if self.prompt.is_some() {
+            self.prompt = None;
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     /// Closes the sheet and hands the keyboard back; a focused element that
     /// left the tree would otherwise leave the keys dead until the next click.
     pub(super) fn close_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {

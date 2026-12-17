@@ -166,9 +166,18 @@ impl NotesPage {
         dragged.path.parent() != Some(folder)
     }
 
+    pub(super) fn rebuild_pinned_set(&mut self) {
+        self.pinned_set = Arc::new(
+            self.prefs
+                .pinned
+                .iter()
+                .map(|relative| self.store_root.join(relative))
+                .collect(),
+        );
+    }
+
     pub(super) fn is_pinned(&self, path: &Path) -> bool {
-        let relative = store_relative(&self.store_root, path);
-        self.prefs.pinned.iter().any(|pinned| pinned == &relative)
+        self.pinned_set.contains(path)
     }
 
     pub(super) fn toggle_pin(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -204,6 +213,10 @@ impl NotesPage {
             self.notice(cx, NoticeKind::Info, "note pinned");
         }
         self.prefs.save();
+        self.rebuild_pinned_set();
+        // unpinning the row the Pinned scope's cursor sits on removes that
+        // row; a cursor on a row that is gone must not stay armed
+        self.prune_tree_cursor();
         cx.notify();
     }
 
@@ -238,7 +251,10 @@ impl NotesPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let can_create = self.notes_scope.is_some() || !self.tree.is_empty();
+        // The launch creates the store root, so there is always somewhere to
+        // put a first note — even an empty whole-store window with no repo
+        // pin. The old tree-empty guard hid both create controls there.
+        let can_create = true;
         let counts = self.list_counts();
         // the left pane of the Tab order, only while the list is drawn: the
         // scope that is on screen is the one on the row
@@ -446,6 +462,7 @@ impl NotesPage {
                         row.child(
                             div()
                                 .id("note-new")
+                                .debug_selector(|| "note-new".into())
                                 .a11y_toggle("New note", self.create_open)
                                 .cursor_pointer()
                                 .rounded(px(6.))
@@ -863,7 +880,7 @@ impl NotesPage {
             .flex()
             .flex_col();
         for (index, path) in rows.iter().enumerate() {
-            if let Some(item) = self.tree_item_for(path) {
+            if let Some(item) = self.pinned_note_item(path) {
                 list = list.child(self.render_tree_row(&item, 0, index, editor_text.as_ref(), cx));
             }
         }
@@ -919,18 +936,6 @@ impl NotesPage {
         (self.note_membership.len(), pins)
     }
 
-    /// The pinned notes in the current tree scope, in pin order.
-    pub(super) fn pinned_paths(&self) -> Vec<PathBuf> {
-        let scope = self.notes_root();
-        self.prefs
-            .pinned
-            .iter()
-            .map(|relative| self.store_root.join(relative))
-            .filter(|path| path.is_file())
-            .filter(|path| path.starts_with(&scope))
-            .collect()
-    }
-
     /// The pinned scope's rows: the pins that actually draw, in pin order.
     /// A pin whose note left the tree — or that the tag filter hides — has no
     /// row, so it must not be a cursor stop either: the index the cursor keeps
@@ -943,10 +948,19 @@ impl NotesPage {
     /// the tree's own order: a pin is a deliberate choice, and "newest first"
     /// would shuffle a hand-made list under the user.
     pub(super) fn pinned_rows(&self) -> Vec<PathBuf> {
-        self.pinned_paths()
-            .into_iter()
+        self.prefs
+            .pinned
+            .iter()
+            .map(|relative| self.store_root.join(relative))
             .filter(|path| self.note_membership.contains(path))
             .collect()
+    }
+
+    /// A pinned row's cached tree item. `render_pinned_list` used to search
+    /// the filtered tree for each row on every frame; the note items are built
+    /// with the membership set, so a frame is one map lookup per pin.
+    pub(super) fn pinned_note_item(&self, path: &Path) -> Option<Arc<notes_core::NotesTreeItem>> {
+        self.note_items.get(path).cloned()
     }
 
     /// Where the cursor sits in the pinned rows, if it is still one of them.
@@ -1011,7 +1025,7 @@ impl NotesPage {
                 // child to step into
                 list_nav::ListKey::Left | list_nav::ListKey::Right => return,
                 list_nav::ListKey::Menu => {
-                    let Some(path) = self.tree_cursor.clone() else {
+                    let Some(path) = self.cursor_in_scope() else {
                         return;
                     };
                     self.open_row_menu(path, false, window.mouse_position(), cx);
@@ -1021,7 +1035,7 @@ impl NotesPage {
             return;
         }
         if event.keystroke.modifiers.control && key == "d" {
-            if let Some(path) = self.tree_cursor.clone() {
+            if let Some(path) = self.cursor_in_scope() {
                 self.duplicate_path(path, window, cx);
             }
             cx.stop_propagation();
@@ -1029,12 +1043,12 @@ impl NotesPage {
         }
         match key {
             "f2" => {
-                if let Some(path) = self.tree_cursor.clone() {
+                if let Some(path) = self.cursor_in_scope() {
                     self.start_prompt(PromptKind::Rename, path, window, cx);
                 }
             }
             "delete" | "backspace" => {
-                if let Some(path) = self.tree_cursor.clone() {
+                if let Some(path) = self.cursor_in_scope() {
                     self.trash_path(path, window, cx);
                 }
             }
@@ -1102,6 +1116,29 @@ impl NotesPage {
     /// hidden note still works.
     pub(super) fn tree_item_for(&self, path: &Path) -> Option<Arc<notes_core::NotesTreeItem>> {
         find_tree_item(&self.drawn_tree(), path)
+    }
+
+    /// The cursor row, if the list that is actually drawn contains it. Opening
+    /// a note from quick open or search can leave the cursor pointing at a
+    /// note a tag filter hides, or at a note the Pinned scope does not hold;
+    /// a tree verb reads this, never the bare `tree_cursor`, so it cannot act
+    /// on a row the user cannot see.
+    pub(super) fn cursor_in_scope(&self) -> Option<PathBuf> {
+        let path = self.tree_cursor.as_ref()?;
+        let drawn = match self.list_scope {
+            ListScope::All => find_tree_item(&self.drawn_tree(), path).is_some(),
+            ListScope::Pinned => self.pinned_rows().iter().any(|row| row == path),
+        };
+        drawn.then(|| path.clone())
+    }
+
+    /// Drops a cursor whose row the current filter or pin list no longer
+    /// draws. Called after a tag rebuild and a pin change; the frame callers
+    /// read the cached membership, never the disk.
+    pub(super) fn prune_tree_cursor(&mut self) {
+        if self.cursor_in_scope().is_none() {
+            self.tree_cursor = None;
+        }
     }
 
     pub(super) fn move_tree_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1215,7 +1252,7 @@ impl NotesPage {
     }
 
     pub(super) fn activate_tree_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.tree_cursor.clone() else {
+        let Some(path) = self.cursor_in_scope() else {
             return;
         };
         let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
@@ -1228,6 +1265,13 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The chip row is its own keyboard pane. A key it leaves unhandled
+        // must not fall through into the tree's verbs — Delete on a chip used
+        // to trash whatever note the dimmed tree cursor still named. Global
+        // chords still bubble past this handler to the page root.
+        if self.tag_focus.is_focused(window) {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         // The tree keeps Left/Right for collapse/expand, so only Tab is a
         // pane move. It is the row start: Shift+Tab goes nowhere, and both
@@ -1255,14 +1299,14 @@ impl NotesPage {
             return;
         }
         if event.keystroke.modifiers.control && key == "d" {
-            if let Some(path) = self.tree_cursor.clone() {
+            if let Some(path) = self.cursor_in_scope() {
                 self.duplicate_path(path, window, cx);
             }
             cx.stop_propagation();
             return;
         }
         if event.keystroke.modifiers.shift && key == "f10" {
-            if let Some(path) = self.tree_cursor.clone() {
+            if let Some(path) = self.cursor_in_scope() {
                 let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
                 self.open_row_menu(path, is_folder, window.mouse_position(), cx);
             }
@@ -1280,12 +1324,12 @@ impl NotesPage {
             "right" => self.expand_or_child(cx),
             "enter" => self.activate_tree_cursor(window, cx),
             "f2" => {
-                if let Some(path) = self.tree_cursor.clone() {
+                if let Some(path) = self.cursor_in_scope() {
                     self.start_prompt(PromptKind::Rename, path, window, cx);
                 }
             }
             "delete" | "backspace" => {
-                if let Some(path) = self.tree_cursor.clone() {
+                if let Some(path) = self.cursor_in_scope() {
                     self.trash_path(path, window, cx);
                 }
             }
@@ -1645,11 +1689,21 @@ impl NotesPage {
             .p_0p5()
             .opacity(0.55)
             .hover(|style| style.bg(theme::raised()).opacity(1.))
+            // Mouse opens on the press, as the row menu always has; the click
+            // handler is what an accessibility activation invokes.
             .on_mouse_down(MouseButton::Left, {
                 let path = item.full_path.clone();
                 let is_folder = item.is_folder;
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     this.open_row_menu(path.clone(), is_folder, event.position, cx);
+                    cx.stop_propagation();
+                })
+            })
+            .on_click({
+                let path = item.full_path.clone();
+                let is_folder = item.is_folder;
+                cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    this.open_row_menu(path.clone(), is_folder, event.position(), cx);
                     cx.stop_propagation();
                 })
             })

@@ -76,10 +76,8 @@ impl NotesPage {
                 .child("Notes")
                 .on_click(cx.listener(|this, _, window, cx| {
                     // the strip's home tab names the list pane, whichever
-                    // scope it is showing
-                    let focus = this.list_focus().clone();
-                    window.focus(&focus, cx);
-                    cx.notify();
+                    // scope it is showing (and reveals it if it was hidden)
+                    this.focus_list(window, cx);
                 })),
             );
         for (index, chip) in tabs.iter().enumerate() {

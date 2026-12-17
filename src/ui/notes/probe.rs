@@ -69,6 +69,7 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn set_pinned_for_probe(&mut self, pinned: Vec<String>) {
         self.prefs.pinned = pinned;
+        self.rebuild_pinned_set();
     }
 
     /// The search field — for headless probes (typing a term).
@@ -104,7 +105,7 @@ impl NotesPage {
     /// cannot wait out the field's 180 ms debounce on a real timer.
     #[doc(hidden)]
     pub fn run_search_for_probe(&mut self, term: String, cx: &mut Context<Self>) {
-        let root = if self.search_all_notes {
+        let root = if self.search_covers_all_notes() {
             self.store_root.clone()
         } else {
             self.notes_root()
@@ -382,6 +383,12 @@ impl NotesPage {
         super::util::note_path_walks()
     }
 
+    /// How many tree reads happened synchronously on the UI thread.
+    #[doc(hidden)]
+    pub fn sync_tree_loads_for_probe(&self) -> usize {
+        self.sync_tree_loads
+    }
+
     /// The pinned list's scroll offset — for the scroll-into-view probe.
     #[doc(hidden)]
     pub fn pinned_scroll_offset_for_probe(&self) -> gpui::Point<gpui::Pixels> {
@@ -454,6 +461,12 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn search_selected_for_probe(&self) -> usize {
         self.search_selected
+    }
+
+    /// The full results list's scroll offset — for the arrow-key probe.
+    #[doc(hidden)]
+    pub fn search_scroll_offset_for_probe(&self) -> gpui::Point<gpui::Pixels> {
+        self.search_scroll.offset()
     }
 
     /// The quick-open filter field — for headless palette probes.

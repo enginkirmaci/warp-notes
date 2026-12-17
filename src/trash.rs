@@ -191,15 +191,15 @@ pub fn restore_entry(store_root: &Path, entry: &TrashEntry) -> anyhow::Result<Pa
     {
         anyhow::bail!("the Trash entry points outside the store");
     }
-    let target = store_root.join(relative);
-    ensure_under_root(store_root, &target)?;
-    // a reference payload is checked against the same name, so nothing short
-    // of a restore can occupy the path `rename` is about to target
-    let target = unique_restore_path(&payload, target)?;
-    if let Some(parent) = target.parent() {
+    let original_target = store_root.join(relative);
+    ensure_under_root(store_root, &original_target)?;
+    if let Some(parent) = original_target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if payload.is_file() {
+    let target = if payload.is_file() {
+        // the name is claimed with `create_new`, so the probe and the write
+        // cannot disagree even when another window restores at the same moment
+        let target = unique_restore_path(&original_target)?;
         // the name was claimed with an empty `create_new`; the restore is a
         // write into that claim, so a concurrent file can never be the target
         if let Err(err) = std::fs::copy(&payload, &target) {
@@ -222,9 +222,37 @@ pub fn restore_entry(store_root: &Path, entry: &TrashEntry) -> anyhow::Result<Pa
                 payload.display()
             );
         }
+        target
     } else {
-        std::fs::rename(&payload, &target)?;
-    }
+        // A folder's rename has no exclusive claim: an occupied name is tried
+        // as the next ` (restored N)`, and a name another window took between
+        // the probe and the rename is skipped rather than turned into a
+        // permanent failure. A folder is never restored over an existing one.
+        let mut version = 0usize;
+        loop {
+            let candidate = if version == 0 {
+                original_target.clone()
+            } else {
+                suffixed_path(&original_target, Some(version))
+            };
+            if !candidate.exists() {
+                match std::fs::rename(&payload, &candidate) {
+                    Ok(()) => break candidate,
+                    Err(err) => {
+                        if candidate.exists() && version < 1000 {
+                            version += 1;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            if version >= 1000 {
+                anyhow::bail!("no free name was found to restore into");
+            }
+            version += 1;
+        }
+    };
     let _ = std::fs::remove_dir_all(&dir);
     Ok(target)
 }
@@ -327,32 +355,22 @@ fn relative_to_store(store_root: &Path, target: &Path) -> anyhow::Result<PathBuf
     Ok(relative.to_path_buf())
 }
 
-/// The path a restored payload may land on without destroying a live file.
+/// The path a restored file may land on without destroying a live file.
 ///
-/// A folder keeps its ` (restored N)` suffix (there is no exclusive `rename`
-/// for a directory). A file is written through an exclusive `create_new`
-/// instead: the first name the filesystem accepts is the one used, so the
-/// probe and the write cannot disagree even when another window is restoring
-/// the same entry at the same moment. Running out of names is an error, never
-/// a reused path — the entry stays in the Trash and the toast says why, which
-/// is the only safe answer when every spelling a restore could take is
-/// occupied.
-fn unique_restore_path(payload: &Path, target: PathBuf) -> anyhow::Result<PathBuf> {
-    // a folder has no exclusive claim: `rename` onto a path that exists fails,
-    // so a probe is as good as the filesystem will let this be
-    if !payload.is_file() {
-        if !target.exists() {
-            return Ok(target);
-        }
-        return Ok(suffixed_path(&target, None));
-    }
+/// The file is written through an exclusive `create_new`: the first name the
+/// filesystem accepts is the one used, so the probe and the write cannot
+/// disagree even when another window is restoring the same entry at the same
+/// moment. Running out of names is an error, never a reused path — the entry
+/// stays in the Trash and the toast says why, which is the only safe answer
+/// when every spelling a restore could take is occupied.
+fn unique_restore_path(target: &Path) -> anyhow::Result<PathBuf> {
     // a file: the first name `create_new` accepts is the one the copy then
     // fills, so the probe and the write cannot disagree — not with this
     // process, and not with a second window restoring the same entry. The
     // original name is tried first, then ` (restored)`, then ` (restored 2)`
     // and on; running out is an error, never a name already rejected.
-    if claim_file(&target) {
-        return Ok(target);
+    if claim_file(target) {
+        return Ok(target.to_path_buf());
     }
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     let stem = target
@@ -521,6 +539,42 @@ mod tests {
         assert_eq!(restored, root.join("projects/alpha/note (restored).md"));
         assert_eq!(std::fs::read_to_string(note).unwrap(), "new live body");
         assert_eq!(std::fs::read_to_string(restored).unwrap(), "body");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder restore tries every ` (restored N)` name, not just the first:
+    /// a second collision must not turn into a permanent failure while the
+    /// next free name sits empty beside it.
+    #[test]
+    fn a_folder_restore_uses_the_next_free_restored_name() {
+        let root = scratch("warp-notes-trash-folder-collision");
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("projects/alpha/archive");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inside.md"), "body").unwrap();
+        let entry = trash_entry(&root, &folder).unwrap();
+
+        // the old name and the first suffix are both live folders now
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inside.md"), "live").unwrap();
+        let first = root.join("projects/alpha/archive (restored)");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("inside.md"), "older restored").unwrap();
+
+        let restored = restore_entry(&root, &entry).unwrap();
+        assert_eq!(restored, root.join("projects/alpha/archive (restored 2)"));
+        assert_eq!(
+            std::fs::read_to_string(restored.join("inside.md")).unwrap(),
+            "body"
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("inside.md")).unwrap(),
+            "live"
+        );
+        assert_eq!(
+            std::fs::read_to_string(first.join("inside.md")).unwrap(),
+            "older restored"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -202,7 +202,19 @@ impl NotesPage {
         self.find_note = None;
         self.age_cache = None;
         self.outline_cache = None;
-        self.tree_cursor = Some(path.clone());
+        // Only a note the list actually draws becomes the cursor: a note
+        // reached from quick open while a tag chip hides it, or opened in the
+        // Pinned scope without being pinned, must not arm a tree verb on a
+        // row the user cannot see.
+        let drawn = match self.list_scope {
+            super::tree::ListScope::All => {
+                self.tag_filter.is_none() || self.note_membership.contains(&path)
+            }
+            super::tree::ListScope::Pinned => self.pinned_rows().iter().any(|row| row == &path),
+        };
+        if drawn {
+            self.tree_cursor = Some(path.clone());
+        }
         self.open_note = Some(path.clone());
         let folder = path.parent().map(Path::to_path_buf);
         let relative = store_relative(&self.store_root, &path);
@@ -371,6 +383,9 @@ impl NotesPage {
         self.editor
             .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.set_note_window_title(window);
+        // the editor is gone from the frame; without a successor the keys go
+        // nowhere until the next click (even Ctrl+P/Ctrl+N stop answering)
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -450,7 +465,10 @@ impl NotesPage {
             return;
         };
         self.closed_tabs.remove(0);
-        if path.is_file() {
+        // The stack is store-scoped; a path that escaped it (a symlink
+        // retargeted since the tab closed) must not be opened as a note.
+        let inside = notes_core::ensure_under_root(&self.store_root, &path).is_ok();
+        if inside && path.is_file() {
             self.expand_to(&path);
             self.open_note_new_tab(path, window, cx);
         } else {
@@ -617,6 +635,44 @@ impl NotesPage {
             .tree_cursor
             .as_ref()
             .map(|path| rewrite_path(path, old, new));
+        // history and the reopen stack carry paths too: a rename/move must
+        // not leave Alt+Left or Ctrl+Shift+T pointing at a path that no
+        // longer exists. Duplicates can appear when a rewritten entry meets
+        // one already in the list; the current history position stays on the
+        // same entry.
+        let current = self.history_index.min(self.history.len().saturating_sub(1));
+        let rewritten_history: Vec<PathBuf> = self
+            .history
+            .iter()
+            .map(|path| rewrite_path(path, old, new))
+            .collect();
+        let mut history: Vec<PathBuf> = Vec::with_capacity(rewritten_history.len());
+        let mut history_index = 0usize;
+        for (index, path) in rewritten_history.into_iter().enumerate() {
+            if let Some(at) = history.iter().position(|entry| entry == &path) {
+                if index == current {
+                    history_index = at;
+                }
+            } else {
+                if index == current {
+                    history_index = history.len();
+                }
+                history.push(path);
+            }
+        }
+        self.history = history;
+        self.history_index = history_index.min(self.history.len().saturating_sub(1));
+        let mut closed_tabs: Vec<PathBuf> = Vec::with_capacity(self.closed_tabs.len());
+        for path in self
+            .closed_tabs
+            .iter()
+            .map(|path| rewrite_path(path, old, new))
+        {
+            if !closed_tabs.contains(&path) {
+                closed_tabs.push(path);
+            }
+        }
+        self.closed_tabs = closed_tabs;
         // the find bar's cache is keyed on the open note's path: a rename moves
         // the document to a new path without touching its text, so the key has
         // to move with it or the next frame reads the rename as a note switch
@@ -627,12 +683,20 @@ impl NotesPage {
             .map(|path| rewrite_path(path, old, new));
         rewrite_pref_list(&mut self.prefs.recent, &self.store_root, old, new);
         rewrite_pref_list(&mut self.prefs.pinned, &self.store_root, old, new);
+        self.rebuild_pinned_set();
         self.prefs.save();
         self.remember_expanded();
         self.age_cache = None;
         self.note_names_stale = true;
         let scope = self.notes_root();
         self.refresh_tree(&scope, cx);
+        if self.context_open && self.context_tab == ContextTab::Links {
+            self.refresh_backlinks(cx);
+        }
+        let term = self.search.read(cx).value().trim().to_string();
+        if !term.is_empty() {
+            self.run_search(term, cx);
+        }
         cx.notify();
     }
 

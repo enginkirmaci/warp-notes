@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::probe::find_tree_item;
-use super::util::{collect_folder_counts, collect_note_paths, poll_wanted, same_tree};
+use super::util::{collect_folder_counts, collect_note_items, poll_wanted, same_tree};
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
 impl NotesPage {
@@ -59,8 +58,24 @@ impl NotesPage {
         // keyed by PathBuf: to_str() collapses non-UTF-8 roots to "" and
         // would re-walk the tree every frame
         if self.tree_loaded_for.as_ref() != Some(&root) {
-            let tree = notes_core::load_tree(&root);
-            self.adopt_tree(root, tree, cx);
+            // A walk for this root is already on its way: wait for it rather
+            // than reading the store a second time on the frame's own thread.
+            if self
+                .tree_walk_pending
+                .as_ref()
+                .is_some_and(|(pending_root, _)| pending_root == &root)
+            {
+                return;
+            }
+            if !self.tree_ever_loaded {
+                self.sync_tree_loads += 1;
+                let tree = notes_core::load_tree(&root);
+                self.adopt_tree(root, tree, cx);
+                return;
+            }
+            // A scope change after the opening frame walks off the UI thread,
+            // like every other store walk; the old rows stay until it lands.
+            self.refresh_tree(&root, cx);
         }
     }
 
@@ -96,6 +111,7 @@ impl NotesPage {
         self.folder_counts = Arc::new(folder_counts);
         self.note_count = note_count;
         self.tree_loaded_for = Some(root);
+        self.tree_ever_loaded = true;
         self.note_names_stale = true;
         self.rebuild_filtered_tree();
         // the tree moved, so the tags may have too: the scan rides the walk's
@@ -159,10 +175,11 @@ impl NotesPage {
     /// from the frame: `pinned_rows` and `filtered_counts` are membership
     /// tests and they run per frame.
     fn rebuild_membership(&mut self) {
-        let mut paths = Vec::new();
-        collect_note_paths(&self.filtered_tree, &mut paths);
-        let mut membership = std::collections::HashSet::with_capacity(paths.len());
-        membership.extend(paths);
+        let mut items = HashMap::new();
+        collect_note_items(&self.filtered_tree, &mut items);
+        let mut membership = std::collections::HashSet::with_capacity(items.len());
+        membership.extend(items.keys().cloned());
+        self.note_items = Arc::new(items);
         self.note_membership = Arc::new(membership);
         self.note_membership_builds += 1;
     }
@@ -181,11 +198,7 @@ impl NotesPage {
         }
         self.tag_filter = tag;
         self.rebuild_filtered_tree();
-        if let Some(cursor) = self.tree_cursor.clone()
-            && find_tree_item(&self.filtered_tree, &cursor).is_none()
-        {
-            self.tree_cursor = None;
-        }
+        self.prune_tree_cursor();
         cx.notify();
     }
 
@@ -254,6 +267,7 @@ impl NotesPage {
     ) {
         self.refresh_generation += 1;
         let generation = self.refresh_generation;
+        self.tree_walk_pending = Some((root.clone(), generation));
         self.note_names_stale = true;
         let walk_root = root.clone();
         cx.spawn(async move |this, cx| {
@@ -262,6 +276,13 @@ impl NotesPage {
                 .spawn(async move { notes_core::load_tree(&walk_root) })
                 .await;
             let _ = this.update(cx, |this: &mut NotesPage, cx| {
+                if this.tree_walk_pending.as_ref().is_some_and(
+                    |(pending_root, pending_generation)| {
+                        pending_root == &root && *pending_generation == generation
+                    },
+                ) {
+                    this.tree_walk_pending = None;
+                }
                 if this.refresh_generation != generation {
                     return;
                 }
@@ -318,6 +339,7 @@ impl NotesPage {
                     this.tag_filter = None;
                 }
                 this.rebuild_filtered_tree();
+                this.prune_tree_cursor();
                 cx.notify();
             });
         })
@@ -532,6 +554,7 @@ impl NotesPage {
         self.prefs
             .pinned
             .retain(|relative| requested.join(relative).is_file());
+        self.rebuild_pinned_set();
         // the remembered folders belong to the store being left behind: saved
         // after the clear below, they would rejoin onto the new root
         self.prefs.expanded.clear();
@@ -540,6 +563,7 @@ impl NotesPage {
         self.active_tab = 0;
         self.tab_menu = None;
         self.history.clear();
+        self.closed_tabs.clear();
         self.history_index = 0;
         self.open_note = None;
         self.saved_text.clear();
@@ -550,10 +574,8 @@ impl NotesPage {
         self.tree_cursor = None;
         self.expanded.clear();
         self.adopt_tree_empty(cx);
-        self.search_hits.clear();
-        self.search_capped = false;
-        self.search
-            .update(cx, |field, cx| field.set_value(String::new(), window, cx));
+        self.clear_search(window, cx);
+        self.search_all_notes = true;
         self.search_results_open = false;
         self.palette_open = false;
         self.trash_open = false;
@@ -642,26 +664,73 @@ impl NotesPage {
         if let Some(path) = open.clone() {
             let text = self.editor.read(cx).value().to_string();
             if self.conflict || self.conflicts.contains(&path) {
-                Self::park_recovery(&path, &text);
+                if Self::park_recovery(&path, &text).is_ok() {
+                    self.dirty.remove(&path);
+                    self.conflicts.remove(&path);
+                    self.conflict = false;
+                }
             } else if text != self.saved_text {
                 // the quit flush is a write like any other: an external edit
                 // that landed since the last autosave must not be clobbered
                 match Self::write_checked(&path, &text, self.saved_meta) {
-                    Ok(true) => tracing::info!("saved {}", path.display()),
-                    Ok(false) => Self::park_recovery(&path, &text),
-                    Err(err) => tracing::warn!("could not save {} on exit: {err}", path.display()),
+                    Ok(true) => {
+                        tracing::info!("saved {}", path.display());
+                        self.saved_text = text;
+                        self.saved_meta = notes_core::note_meta(&path);
+                        self.dirty.remove(&path);
+                        self.conflicts.remove(&path);
+                    }
+                    Ok(false) => {
+                        if Self::park_recovery(&path, &text).is_ok() {
+                            self.conflict = true;
+                            self.conflicts.insert(path);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not save {} on exit: {err}", path.display());
+                        // a failed exit write must not lose the text either:
+                        // keep a recovery copy, and keep the buffer in `dirty`
+                        // if even that fails
+                        if Self::park_recovery(&path, &text).is_ok() {
+                            self.dirty.remove(&path);
+                            self.conflicts.remove(&path);
+                        }
+                    }
                 }
+            } else {
+                self.dirty.remove(&path);
+                self.conflicts.remove(&path);
             }
         }
-        for (path, text) in std::mem::take(&mut self.dirty) {
+        let parked: Vec<(PathBuf, String)> = self
+            .dirty
+            .iter()
+            .map(|(path, text)| (path.clone(), text.clone()))
+            .collect();
+        for (path, text) in parked {
             if open.as_ref() == Some(&path) {
                 // the open note (and its conflict copy) was handled above
                 continue;
             }
             if self.conflicts.contains(&path) {
-                Self::park_recovery(&path, &text);
-            } else if let Err(err) = notes_core::write_note(&path, &text) {
-                tracing::warn!("could not save {} on exit: {err}", path.display());
+                if Self::park_recovery(&path, &text).is_ok() {
+                    self.dirty.remove(&path);
+                    self.conflicts.remove(&path);
+                }
+            } else {
+                match notes_core::write_note(&path, &text) {
+                    Ok(()) => {
+                        self.dirty.remove(&path);
+                        self.conflicts.remove(&path);
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not save {} on exit: {err}", path.display());
+                        if Self::park_recovery(&path, &text).is_ok() {
+                            self.dirty.remove(&path);
+                            self.conflicts.remove(&path);
+                        }
+                    }
+                }
             }
         }
         self.sync_active_tab();

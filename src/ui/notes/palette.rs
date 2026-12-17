@@ -321,7 +321,7 @@ impl NotesPage {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
         } else {
-            window.focus(&self.tree_focus, cx);
+            self.restore_focus(window, cx);
         }
         cx.notify();
     }
@@ -434,7 +434,7 @@ impl NotesPage {
         };
         self.palette_selected = index;
         self.palette_open = false;
-        self.open_note_new_tab(item.path, window, cx);
+        self.open_note_anywhere_in_new_tab(item.path, window, cx);
     }
 
     /// The row menu's "Move to folder…": a keyboard-first card over the

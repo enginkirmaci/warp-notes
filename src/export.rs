@@ -572,17 +572,42 @@ fn escape(text: &str) -> String {
 /// renderer prints its words as text.
 ///
 /// The check is on the text the browser will see, not on a decoded form: a
-/// scheme is compared after trimming the leading whitespace and control bytes
-/// a browser ignores, and case-insensitively, the way URL parsing does.
+/// scheme is compared after removing the ASCII tab/CR/LF a browser drops
+/// anywhere in a URL and trimming the leading whitespace and control bytes it
+/// ignores, case-insensitively, the way URL parsing does.
 fn safe_href(url: &str) -> Option<String> {
-    let trimmed = url.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    // URL parsing removes tab, LF and CR wherever they appear — including in
+    // the middle of a scheme (`java\tscript:`), which is why trimming only
+    // the ends is not enough.
+    let stripped: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let trimmed = stripped.trim_matches(|c: char| c.is_whitespace() || c.is_control());
     if trimmed.is_empty() {
+        return None;
+    }
+    // Any other control character could be normalized differently by the
+    // browser than by this check; refuse the destination instead of guessing.
+    if trimmed.chars().any(char::is_control) {
         return None;
     }
     // a fragment or a relative path is the document's own business; a
     // protocol-relative `//host` is somebody else's, but it is still a page
     // address, not script, and it is resolved like the rest of the page
-    if trimmed.starts_with('#') || !has_scheme(trimmed) {
+    if trimmed.starts_with('#') {
+        return Some(trimmed.to_string());
+    }
+    if !has_scheme(trimmed) {
+        // A colon before any `/`, `?` or `#` is the scheme position. A head
+        // there that is not a valid scheme is not a relative path a browser
+        // resolves predictably (it may strip or percent-encode the odd
+        // character), so refuse it rather than export an anchor.
+        if let Some((head, _)) = trimmed.split_once(':')
+            && !head.contains(['/', '?', '#'])
+        {
+            return None;
+        }
         return Some(trimmed.to_string());
     }
     let scheme = trimmed
@@ -798,6 +823,29 @@ mod tests {
                 "the neutralized link keeps its label: {html}"
             );
         }
+    }
+
+    /// A browser drops ASCII tab/CR/LF anywhere in a URL before it parses
+    /// the scheme, so `<java\tscript:...>` is a live script link to it. The
+    /// autolink parser accepts the form; the export must not.
+    #[test]
+    fn a_scheme_split_by_whitespace_control_bytes_is_neutralized() {
+        for url in [
+            "java\tscript://%0aalert(1)",
+            "java\nscript://%0aalert(1)",
+            "java\rscript://%0aalert(1)",
+        ] {
+            assert_eq!(safe_href(url), None, "{url:?} must not be a page address");
+        }
+        let html = to_html("Hostile", "<java\tscript://%0aalert(1)>\n");
+        assert!(
+            !html.contains("<a ") && !html.contains("href="),
+            "the split scheme must not become an anchor: {html}"
+        );
+        assert!(
+            html.contains("class=\"link-off\""),
+            "its words stay as text: {html}"
+        );
     }
 
     /// A page address is the point of a link, so the allowed schemes and a
