@@ -26,7 +26,7 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 - **Multi-instance is free**: every launch opens its own window, and the window
   outlives Warp Station.
 
-## Store and migrations
+## Store
 
 - The store is user content and is shared with Warp Station through
   `warpui_kit_platform::notes`; keep the on-disk format compatible. One
@@ -52,8 +52,6 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
   whole store or the pinned repo's folder. `daily.md` seeds a fresh one, else
   the day starts as `# YYYY-MM-DD`. `open_todays_note` tests `is_file()` first,
   so a second press the same day is a plain open and never rewrites the day.
-- `paths::migrate_legacy_layout()` runs before logging and marks its scan
-  one-shot; name collisions keep both sides and retry on the next start.
 - `AppPaths::config_dir()` is the app's settings folder, **not** the store.
 - Recovered buffers live at `<config_dir>/recovery/<stamp>-<rand>-<name>`, written
   by `NotesPage::park_recovery` when a buffer conflicts. `src/recovery.rs` owns
@@ -71,11 +69,19 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 - The tree's cursor belongs to `tree_focus`, and the Pinned scope keeps its own
   `pinned_focus` and handler; do not add a window-level tree key handler.
   `list_focus()` is the drawn scope's handle, so a hidden list never takes the
-  keys.
+  keys. `tree_cursor` is only set for a note the drawn list actually shows
+  (a tag filter can hide a note opened from quick open), and tree verbs read
+  `cursor_in_scope`, never the bare cursor. The chip row is its own keyboard
+  pane: a key it leaves unhandled must not fall through into tree verbs.
+  `Shift+F10` in either list anchors the row menu to the cursor row's
+  bottom-left (from the drawn viewport and scroll offset); pointer-opened
+  menus keep the pointer position.
 - Every dialog and menu hands the keys back through `restore_focus()`, and the
   keyboard sheet returns them to `page_focus`.
 - The find bar's hits are cached against the editor's `revision()` and the open
   note, so a reload or a note switch recomputes them before the next Enter.
+  A document edit refreshes the hits and count without moving the editor
+  selection; only an explicit query change selects the first match.
 - `warpui_kit_core::pane_nav` carries the two panes; the editor keeps
   `Tab`/`Shift+Tab` for indent, so `Ctrl+Shift+E` is the way back.
 - `Ctrl+K` is the editor's insert-link: the kit binds it in the editor's key
@@ -123,15 +129,26 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   to Trash and the toast offers Undo for eight seconds; the Trash card is the
   recovery surface.
 - **Every buffer a Trash takes with the entry is parked first.**
-  `trash_path` writes the open buffer, then calls `park_scope`, which writes a
-  recovery copy for every `dirty` path equal to or under the trashed entry and
-  only then drops it. `dirty` also holds notes that are *not* open (a parked
-  conflict never writes a recovery file of its own), and the Trash moves their
-  only disk copy, so a `retain` without the park destroys the text. The park
-  runs on the success path only: a failed Trash leaves the editor as it was.
+  `trash_path` writes the open buffer, then calls `park_scope` before
+  `trash_entry`; `park_scope` writes a recovery copy for every `dirty` path
+  equal to or under the entry and returns the list, and `drop_parked` drops
+  them only after the move succeeded. `park_recovery` returns its result: a
+  failed copy cancels the Trash before the note moves, and a failed Trash
+  leaves the editor and its parked buffers as they were. `dirty` also holds
+  notes that are *not* open (a parked conflict never writes a recovery file of
+  its own), and the Trash moves their only disk copy, so a `retain` without
+  the park destroys the text.
 - **Search is store-wide by default.** The popup's scope chip narrows it to
   the pinned repo; opening a hit outside the tree scope drops the pin so the
-  tree and the open note agree.
+  tree and the open note agree. That includes the new-tab paths (search
+  Ctrl+Enter and quick open), and dropping the pin resets the chip to all
+  notes and reruns an active query. A new term clears the previous hits until
+  its walk lands; a programmatic clear bumps the generation so an in-flight
+  walk cannot repopulate the field.
+- **A modal card owns the keyboard; a popover menu does not.** While a card is
+  open the root handler returns before any global chord, and Escape closes
+  only the top card. Toasts paint above a card's scrim but stay below a
+  popover menu.
 - **No new external crate for UI shapes.** Reuse the kit's field/menu/
   text-menu controls and the app's own overlay shell; the quick-open card, the
   folder picker and the search results all share it.
@@ -142,12 +159,16 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   walks the scope on the background executor behind a generation, and each
   note goes through `write_checked`, so a file that changed during the walk is
   a conflict. The toast lands with the pass, not before it.
-- **The drawn tree's membership is a set, not a walk.** `note_membership` is
-  built by `adopt_tree_sorted`/`rebuild_filtered_tree` and read by the head's
-  counts and `pinned_rows`; both run per frame, and under a chip a walk of the
-  tree is `O(pins x notes)`. `tests/notes_probe.rs`'s counts probe asserts the
-  per-frame path moved neither build counter nor the thread-local note-path
-  walk counter — do not reintroduce a `collect_note_paths` call in a frame.
+- **The drawn tree's membership is a set, not a walk.** `note_membership` and
+  the path→item map `note_items`, plus the absolute `pinned_set`, are built by
+  `adopt_tree_sorted`/`rebuild_filtered_tree` (or pin/store changes) and read
+  by the head's counts, the pinned rows, and a row's star; all run per frame,
+  and under a chip a walk of the tree is `O(pins x notes)`. `tests/notes_probe.rs`'s
+  counts probe asserts the per-frame path moved neither build counter nor the
+  thread-local note-path walk counter — do not reintroduce a `collect_note_paths`
+  call in a frame. Only the opening tree load is synchronous; a later scope
+  change (Up, an outside search hit, store switch) walks on the background
+  executor behind `refresh_generation` and `tree_walk_pending`.
 - **The list's order is a pure re-sort, not a re-walk.**
   `notes_store::sort_tree` is the order: folders before notes always, then
   notes by name or by `modified` descending; both comparators are total
