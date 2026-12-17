@@ -963,6 +963,28 @@ impl NotesPage {
         self.note_items.get(path).cloned()
     }
 
+    /// Where a keyboard-opened pinned row menu attaches: the bottom-left of
+    /// the cursor's row in the drawn list. Pointer-opened menus keep their
+    /// event position, so this only serves Shift+F10 (the `ListKey::Menu`).
+    fn pinned_row_menu_anchor(&self, index: usize) -> Option<gpui::Point<gpui::Pixels>> {
+        row_menu_anchor(
+            self.pinned_scroll.bounds(),
+            self.pinned_scroll.offset(),
+            index,
+        )
+    }
+
+    /// The tree's form of [`Self::pinned_row_menu_anchor`]: the uniform list's
+    /// viewport and scroll offset reconstruct the row's bottom-left.
+    fn tree_row_menu_anchor(&self, index: usize) -> Option<gpui::Point<gpui::Pixels>> {
+        let state = self.tree_scroll.0.borrow();
+        row_menu_anchor(
+            state.base_handle.bounds(),
+            state.base_handle.offset(),
+            index,
+        )
+    }
+
     /// Where the cursor sits in the pinned rows, if it is still one of them.
     pub(super) fn pinned_cursor_index(&self, rows: &[PathBuf]) -> Option<usize> {
         self.tree_cursor
@@ -1028,7 +1050,13 @@ impl NotesPage {
                     let Some(path) = self.cursor_in_scope() else {
                         return;
                     };
-                    self.open_row_menu(path, false, window.mouse_position(), cx);
+                    let rows = self.pinned_rows();
+                    let anchor = rows
+                        .iter()
+                        .position(|row| row == &path)
+                        .and_then(|index| self.pinned_row_menu_anchor(index))
+                        .unwrap_or_else(|| window.mouse_position());
+                    self.open_row_menu(path, false, anchor, cx);
                 }
             }
             cx.stop_propagation();
@@ -1308,7 +1336,13 @@ impl NotesPage {
         if event.keystroke.modifiers.shift && key == "f10" {
             if let Some(path) = self.cursor_in_scope() {
                 let is_folder = self.tree_item_for(&path).is_some_and(|item| item.is_folder);
-                self.open_row_menu(path, is_folder, window.mouse_position(), cx);
+                let rows = self.visible_row_paths();
+                let anchor = rows
+                    .iter()
+                    .position(|(row, _)| row == &path)
+                    .and_then(|index| self.tree_row_menu_anchor(index))
+                    .unwrap_or_else(|| window.mouse_position());
+                self.open_row_menu(path, is_folder, anchor, cx);
             }
             cx.stop_propagation();
             return;
@@ -1780,6 +1814,31 @@ impl NotesPage {
         .debug_selector(|| "notes-tree-rows".into())
         .into_any_element()
     }
+}
+
+/// The bottom-left point of a uniform row in a list, reconstructed from the
+/// drawn viewport and scroll offset. `None` before the list has a size or when
+/// the row is outside the viewport, so a keyboard opener can fall back to the
+/// pointer while the list is still laying out.
+fn row_menu_anchor(
+    viewport: gpui::Bounds<gpui::Pixels>,
+    offset: gpui::Point<gpui::Pixels>,
+    index: usize,
+) -> Option<gpui::Point<gpui::Pixels>> {
+    let row_height = px(theme::scaled(TREE_ROW_HEIGHT));
+    if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) || row_height <= px(0.) {
+        return None;
+    }
+    let row_top = viewport.origin.y + offset.y + row_height * index as f32;
+    let row_bottom = row_top + row_height;
+    let viewport_bottom = viewport.origin.y + viewport.size.height;
+    if row_bottom <= viewport.origin.y || row_top >= viewport_bottom {
+        return None;
+    }
+    Some(gpui::point(
+        viewport.origin.x + px(theme::TREE_INSET),
+        row_bottom.min(viewport_bottom),
+    ))
 }
 
 /// The pin a press at `cap` would have dropped, when the list is full.

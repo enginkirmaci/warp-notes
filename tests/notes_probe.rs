@@ -5141,19 +5141,45 @@ fn shift_f10_opens_the_cursor_rows_actions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
 
+    // park the pointer far from the list: the keyboard menu must not open
+    // where the mouse happens to rest
+    cx.simulate_mouse_move(
+        Point::new(px(900.), px(600.)),
+        None::<MouseButton>,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+
     let focus = page.read_with(cx, |page, _| page.tree_focus_handle());
     cx.update(|window, cx| window.focus(&focus, cx));
     cx.run_until_parked();
     // one step down, so the cursor is on a row whose menu is worth opening
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let cursor = page
+        .read_with(cx, |page, _| page.tree_cursor_for_probe())
+        .expect("the cursor is on a row");
+    let row_selector: &'static str = Box::leak(
+        format!(
+            "note-item-{}",
+            cursor.file_name().unwrap().to_string_lossy()
+        )
+        .into_boxed_str(),
+    );
+    let row = bounds(cx, row_selector).expect("the cursor row is drawn");
     cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
 
+    let menu = bounds(cx, "notes-row-menu")
+        .expect("Shift+F10 opens the row menu for the keyboard, as the shortcut sheet says");
     assert!(
-        bounds(cx, "notes-row-menu").is_some(),
-        "Shift+F10 opens the row menu for the keyboard, as the shortcut sheet says"
+        menu.origin.x >= row.origin.x - px(1.)
+            && menu.origin.x <= row.origin.x + row.size.width
+            && menu.origin.y >= row.origin.y
+            && menu.origin.y <= row.origin.y + row.size.height + px(12.),
+        "the keyboard menu hangs off the cursor row ({menu:?} vs {row:?}), not the pointer at (900, 600)"
     );
 
     let _ = std::fs::remove_dir_all(&home);
@@ -5193,6 +5219,12 @@ fn shift_f10_opens_the_row_menu_in_the_pinned_scope(cx: &mut TestAppContext) {
         "the scope switch parked the cursor"
     );
 
+    cx.simulate_mouse_move(
+        Point::new(px(900.), px(600.)),
+        None::<MouseButton>,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
     let focus = page.read_with(cx, |page, _| page.pinned_focus_handle());
     cx.update(|window, cx| window.focus(&focus, cx));
     cx.run_until_parked();
@@ -5203,12 +5235,18 @@ fn shift_f10_opens_the_row_menu_in_the_pinned_scope(cx: &mut TestAppContext) {
         Some(alpha.join("note.md")),
         "the pinned list owns the cursor keys"
     );
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let row = bounds(cx, "note-item-note.md").expect("the pinned row is drawn");
     cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
+    let menu = bounds(cx, "notes-row-menu").expect("Shift+F10 opens the pinned row's menu");
     assert!(
-        bounds(cx, "notes-row-menu").is_some(),
-        "Shift+F10 opens the pinned row's menu"
+        menu.origin.x >= row.origin.x - px(1.)
+            && menu.origin.x <= row.origin.x + row.size.width
+            && menu.origin.y >= row.origin.y
+            && menu.origin.y <= row.origin.y + row.size.height + px(12.),
+        "the pinned keyboard menu hangs off the pinned row ({menu:?} vs {row:?}), not the pointer at (900, 600)"
     );
 
     let _ = std::fs::remove_dir_all(&home);
