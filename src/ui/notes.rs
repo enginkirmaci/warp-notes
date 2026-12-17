@@ -24,6 +24,7 @@ use std::sync::Arc;
 use warpui_kit_core::{about, motion, pane_nav};
 use warpui_kit_markdown::{LiveEditorEvent, LiveEditorState};
 
+mod commands;
 mod dialogs;
 mod editor;
 mod notices;
@@ -38,6 +39,7 @@ mod trash;
 mod tree;
 mod util;
 
+use commands::CommandPaletteMode;
 use dialogs::{EDITOR_SHORTCUTS, PromptState, RowMenu, TREE_SHORTCUTS, TabMenu, WRITING_SHORTCUTS};
 use editor::{Backlink, ContextTab, Heading, TextStats};
 use palette::{FOLDER_PICKER_ROW_PAD, FolderPicker, PALETTE_ROW_PAD, PaletteItem};
@@ -450,6 +452,16 @@ pub struct NotesPage {
     /// elsewhere in the card, and the card's own close paths, so a reopened
     /// card never inherits an old arm.
     trash_empty_armed: bool,
+    /// Ctrl+Shift+P: the curated command palette, and whether it is showing
+    /// the command list or the "New from template…" list.
+    command_palette_open: bool,
+    command_input: Entity<InputState>,
+    command_selected: usize,
+    command_scroll: UniformListScrollHandle,
+    command_mode: CommandPaletteMode,
+    /// The templates read when "New from template…" opens the second list,
+    /// so a frame never walks the template folder.
+    command_templates: Vec<crate::templates::Template>,
     /// Ctrl+P quick open over the whole store.
     palette_open: bool,
     /// Bumped by every open, so a walk that lands after the card closed (or
@@ -583,6 +595,7 @@ impl NotesPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("Folder (optional)"));
         let prompt_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Open a note…"));
+        let command_input = cx.new(|cx| InputState::new(window, cx).placeholder("Run a command…"));
         let folder_picker_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter folders…"));
         cx.subscribe(&folder_picker_input, |this, _, event: &InputEvent, cx| {
@@ -603,6 +616,16 @@ impl NotesPage {
                 // the selection went back to the top, so the list must too:
                 // a kept offset would leave the new first row above the fold
                 this.palette_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&command_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.command_selected = 0;
+                // a new query is a new list: its first row is what Enter
+                // would run, so the scroll offset returns with the selection
+                this.command_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
         })
@@ -834,6 +857,12 @@ impl NotesPage {
             recovery_preview: None,
             recovery_confirm: None,
             trash_empty_armed: false,
+            command_palette_open: false,
+            command_input,
+            command_selected: 0,
+            command_scroll: UniformListScrollHandle::default(),
+            command_mode: CommandPaletteMode::Commands,
+            command_templates: Vec::new(),
             palette_open: false,
             palette_generation: 0,
             search_walks: 0,
@@ -1116,7 +1145,11 @@ impl Render for NotesPage {
                     this.focus_search(window, cx);
                     cx.stop_propagation();
                 } else if control && event.keystroke.key == "p" {
-                    this.open_palette(window, cx);
+                    if event.keystroke.modifiers.shift {
+                        this.open_command_palette(window, cx);
+                    } else {
+                        this.open_palette(window, cx);
+                    }
                     cx.stop_propagation();
                 } else if control && event.keystroke.modifiers.shift && event.keystroke.key == "f" {
                     this.open_search_results(window, cx);
@@ -1326,6 +1359,9 @@ impl Render for NotesPage {
         if self.palette_open {
             root = root.child(self.render_palette(window, cx));
         }
+        if self.command_palette_open {
+            root = root.child(self.render_command_palette(window, cx));
+        }
         if self.search_results_open {
             root = root.child(self.render_search_results(window, cx));
         }
@@ -1401,6 +1437,7 @@ mod tests {
         assert!(editor.iter().any(|key| key == "Ctrl+Shift+Tab"));
         assert!(editor.iter().any(|key| key == "? / Ctrl+/"));
         assert!(editor.iter().any(|key| key == "Ctrl+F"));
+        assert!(editor.iter().any(|key| key == "Ctrl+Shift+P"));
         // Search is the shift chord here: the plain Ctrl+K is the editor's
         // InsertLink, which the Writing group names instead.
         assert!(editor.iter().any(|key| key == "Ctrl+Shift+K"));

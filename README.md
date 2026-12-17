@@ -66,6 +66,12 @@ needs the usual Wayland/Vulkan development packages.
   insert-link shortcut — `Ctrl+Shift+F` opens the full search results,
   `Ctrl+Shift+B` toggles the outline and backlinks panel, and `Ctrl+/` opens
   the shortcut sheet, which lists the editor's own keys too.
+- **A command palette**: `Ctrl+Shift+P` opens a searchable list of the curated
+  actions — new, template and daily notes, search, list and sort, outline,
+  duplicate, copy, Settings and the shortcut sheet — with each action's
+  shortcut beside it. Commands that need an open note stay out of the list
+  until one is open; "New from template…" turns the same card into the
+  template picker.
 - **Tabs** under the titlebar: a single click previews, a double click keeps,
   and a middle click opens a note in a tab of its own. `Ctrl+Shift+T` reopens
   the tab you just closed (one window's last ten), and a tab comes back to the

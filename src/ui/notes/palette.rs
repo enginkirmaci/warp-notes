@@ -248,37 +248,38 @@ impl PaletteRow {
             relative_spans: Vec::new(),
         }
     }
+}
 
-    /// The row's two lines with their match ranges marked, in the same
-    /// `StyledText` shape `highlighted_excerpt` uses for full-text hits.
-    fn marked_text(
-        window: &mut Window,
-        text: &str,
-        spans: &[std::ops::Range<usize>],
-        size: f32,
-        color: gpui::Rgba,
-    ) -> gpui::AnyElement {
-        let mut style = window.text_style();
-        style.font_size = gpui::AbsoluteLength::Pixels(px(size));
-        style.color = color.into();
-        // the row is a fixed height: a long path truncates instead of
-        // wrapping the list's uniform-row maths
-        style.white_space = gpui::WhiteSpace::Nowrap;
-        style.text_overflow = Some(gpui::TextOverflow::Truncate("…".into()));
-        let highlight = gpui::HighlightStyle {
-            background_color: Some(theme::accent_soft().into()),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-        let highlights: Vec<_> = spans
-            .iter()
-            .cloned()
-            .map(|span| (span, highlight))
-            .collect();
-        gpui::StyledText::new(text.to_string())
-            .with_default_highlights(&style, highlights)
-            .into_any_element()
-    }
+/// A row's text with its query matches marked, in the same `StyledText` shape
+/// `highlighted_excerpt` uses for full-text hits. The quick-open and command
+/// cards share it so the two keyboard lists mark the same way.
+pub(super) fn marked_text(
+    window: &mut Window,
+    text: &str,
+    spans: &[std::ops::Range<usize>],
+    size: f32,
+    color: gpui::Rgba,
+) -> gpui::AnyElement {
+    let mut style = window.text_style();
+    style.font_size = gpui::AbsoluteLength::Pixels(px(size));
+    style.color = color.into();
+    // the row is a fixed height: a long path truncates instead of wrapping
+    // the list's uniform-row maths
+    style.white_space = gpui::WhiteSpace::Nowrap;
+    style.text_overflow = Some(gpui::TextOverflow::Truncate("…".into()));
+    let highlight = gpui::HighlightStyle {
+        background_color: Some(theme::accent_soft().into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let highlights: Vec<_> = spans
+        .iter()
+        .cloned()
+        .map(|span| (span, highlight))
+        .collect();
+    gpui::StyledText::new(text.to_string())
+        .with_default_highlights(&style, highlights)
+        .into_any_element()
 }
 
 impl NotesPage {
@@ -1170,14 +1171,14 @@ impl NotesPage {
     ) -> gpui::AnyElement {
         let selected = index == self.palette_selected;
         let path = row.item.path.clone();
-        let title = PaletteRow::marked_text(
+        let title = marked_text(
             window,
             &row.item.title,
             &row.title_spans,
             theme::font_body(),
             theme::text(),
         );
-        let relative = PaletteRow::marked_text(
+        let relative = marked_text(
             window,
             &row.item.relative,
             &row.relative_spans,
@@ -1253,14 +1254,14 @@ impl NotesPage {
         let selected = index == self.palette_selected;
         let title_text = format!("Create \"{}\"", create.title);
         let folder_text = format!("in {}", create.folder_label);
-        let title = PaletteRow::marked_text(
+        let title = marked_text(
             window,
             &title_text,
             &[],
             theme::font_body(),
             theme::accent_ink(),
         );
-        let folder = PaletteRow::marked_text(
+        let folder = marked_text(
             window,
             &folder_text,
             &[],

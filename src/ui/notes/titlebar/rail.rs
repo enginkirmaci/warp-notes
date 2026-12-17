@@ -50,14 +50,22 @@ impl NotesPage {
     /// The tree/list focus shortcuts and the strip's home tab share this so a
     /// hidden list can never be the focus target.
     pub(in crate::ui::notes) fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_list(cx);
+        let focus = self.list_focus().clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Shows the list without moving the keys. Commands that put a surface in
+    /// the list (the create form) call this before opening it, so a hidden
+    /// pane cannot take focus on a control that is not drawn.
+    pub(in crate::ui::notes) fn reveal_list(&mut self, cx: &mut Context<Self>) {
         if !self.list_visible {
             self.list_visible = true;
             self.prefs.list_visible = true;
             self.prefs.save();
+            cx.notify();
         }
-        let focus = self.list_focus().clone();
-        window.focus(&focus, cx);
-        cx.notify();
     }
 
     /// The rail's open section, remembered so a restart reopens it.

@@ -157,13 +157,30 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   to be accounted for when mapping a probe index back. Arrows/End include the
   Create row, and `Ctrl+Enter` opens the new note in a new tab. A failed create
   leaves the card up with its toast. The form stays for folder/template choices.
+- **Ctrl+Shift+P is the command palette, not another quick open.**
+  `src/ui/notes/commands.rs` owns the curated `COMMANDS` table, the
+  `CommandPaletteMode::{Commands, Templates}` state, `command_rows` and the
+  modal card. Every arm calls the same method its menu, button or chord calls;
+  `command_available` hides the open-note verbs (`Outline and links`,
+  `Duplicate note`, `Copy as Markdown`, `Copy as HTML`) until a note is open.
+  Commands that need the Notes surface call `ensure_notes_section()`, and
+  `New note…` or a chosen template calls `reveal_list()` before the create
+  form — `focus_list` shares that helper. "New from template…" swaps the same
+  card into `Templates`; the template list is read once into
+  `command_templates` when entering the mode, and picking one opens the form
+  through `open_create_form_from_template`. The page root checks the shifted
+  chord before the plain `Ctrl+P` branch, and the shortcut sheet names it.
+  Escape or another close restores the editor when a note is open in Notes,
+  else the page/list focus. `overlay_owns_screen` and `close_top_overlay`
+  include the card. No recent-command list or visible mouse entry yet; the
+  first set stays curated.
 - **A modal card owns the keyboard; a popover menu does not.** While a card is
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a
   popover menu.
 - **No new external crate for UI shapes.** Reuse the kit's field/menu/
   text-menu controls and the app's own overlay shell; the quick-open card, the
-  folder picker and the search results all share it.
+  command palette, the folder picker and the search results all share it.
 - **Rename rewrites wikilinks** (evidence: `rewrite_links_in_scope`); a link
   that already failed to resolve is left alone, and a conflicted buffer is
   skipped rather than clobbered. The open buffer is one editor edit on the
@@ -188,7 +205,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   hand and never touches the disk. The pinned scope keeps pin order and is
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
-  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,tabs,dialogs,`
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,tabs,dialogs,`
   `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
   and `src/ui/notes/titlebar/` is a directory module of its own
   (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the

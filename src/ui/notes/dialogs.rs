@@ -69,6 +69,7 @@ pub(super) const TREE_SHORTCUTS: &[(&str, &str)] = &[
 /// the plain chord cannot reach the search field from there.
 pub(super) const EDITOR_SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+P", "Quick open"),
+    ("Ctrl+Shift+P", "Command palette"),
     ("Ctrl+Shift+K", "Search notes"),
     ("Ctrl+Shift+F", "Full search results"),
     ("Ctrl+Shift+B", "Outline and links"),
@@ -793,6 +794,7 @@ impl NotesPage {
     pub(super) fn overlay_owns_screen(&self) -> bool {
         self.prompt.is_some()
             || self.folder_picker.is_some()
+            || self.command_palette_open
             || self.palette_open
             || self.trash_open
             || self.recovery_open
@@ -811,6 +813,8 @@ impl NotesPage {
             cx.notify();
         } else if self.search_results_open {
             self.close_search_results(window, cx);
+        } else if self.command_palette_open {
+            self.close_command_palette(window, cx);
         } else if self.palette_open {
             self.close_palette(window, cx);
         } else if self.shortcut_open {

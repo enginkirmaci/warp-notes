@@ -3593,6 +3593,429 @@ fn ctrl_enter_creates_a_quick_open_note_in_a_new_tab(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Ctrl+Shift+P is the command door: a query filters the curated actions,
+/// Enter runs the selected one, and the card closes behind it.
+#[gpui::test]
+fn command_palette_filters_and_runs_a_command(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-toggle");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "the list starts visible"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "Ctrl+Shift+P opens the command palette"
+    );
+    assert!(
+        bounds(cx, "palette-card").is_none(),
+        "the note quick open stays shut"
+    );
+
+    cx.simulate_input("toggle");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-row-0").is_some(),
+        "the query filters to Toggle list"
+    );
+    assert!(
+        bounds(cx, "command-key-0").is_some(),
+        "the row prints the shortcut it knows"
+    );
+    let row = bounds(cx, "command-row-0").expect("the Toggle list row");
+    let card = bounds(cx, "command-card").expect("the command card");
+    let key = bounds(cx, "command-key-0").expect("the Toggle list keycap");
+    assert!(
+        row.size.width > card.size.width - px(40.),
+        "the command row spans the card so its selected fill is full width"
+    );
+    assert!(
+        key.origin.x > row.origin.x + row.size.width / 2.,
+        "the keycap sits at the row's right edge"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "running a command closes the palette"
+    );
+    assert!(bounds(cx, "notes-sidebar").is_none(), "Toggle list ran");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Commands that act on the open note are not offered as dead rows: with no
+/// note open the query has no match, and once a note is open the same query
+/// copies that note's live buffer.
+#[gpui::test]
+fn command_palette_hides_note_commands_until_a_note_is_open(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-context");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "the command palette is up"
+    );
+    cx.simulate_input("markdown");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-row-0").is_none(),
+        "Copy as Markdown needs an open note"
+    );
+    assert!(
+        bounds(cx, "command-empty").is_some(),
+        "the palette says there is no valid match"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "Escape closes the palette"
+    );
+
+    click(cx, "note-item-note.md");
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("markdown");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-row-0").is_some(),
+        "the open note makes Copy as Markdown available"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "the command closed the palette"
+    );
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("the copy leaves a clipboard item");
+    let text = item.entries.iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(text) => Some(text.text.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        text.as_deref(),
+        Some("# Note\n\nHello **world**.\n"),
+        "the live note text reaches the clipboard"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Escape hands the keyboard back to the editor, which is where the user was
+/// before the command door opened.
+#[gpui::test]
+fn command_palette_escape_returns_the_keys_to_the_editor(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-escape");
+    let note = home.join("notes/projects/alpha/note.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "Ctrl+Shift+P opens the command palette"
+    );
+    assert!(
+        bounds(cx, "palette-card").is_none(),
+        "it does not fall through to the note picker"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "Escape closes the palette"
+    );
+
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let value = page.read(cx).editor_value(cx);
+        assert!(
+            value.starts_with('x'),
+            "typing lands in the editor again: {value:?}"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// "New from template…" is not a dead end: the same card lists the templates,
+/// then opens the create form with the chosen one, which writes its body.
+#[gpui::test]
+fn new_from_template_command_picks_a_template_and_creates_the_note(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-template");
+    let alpha = home.join("notes/projects/alpha");
+    let templates = home.join("notes/.warp-notes/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    std::fs::write(templates.join("meeting.md"), "Agenda for {{title}}\n").unwrap();
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("template");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-row-0").is_some(),
+        "New from template is a command"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "the card stays open for the template choice"
+    );
+
+    cx.simulate_input("meeting");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-row-0").is_some(),
+        "the template is listed"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "picking a template leaves the palette"
+    );
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "the create form is armed with the template"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let created = alpha.join("meeting.md");
+    assert!(created.is_file(), "the template command wrote {created:?}");
+    assert_eq!(
+        std::fs::read_to_string(&created).unwrap(),
+        "Agenda for meeting\n",
+        "the template body is rendered into the new note"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The palette is a window-level door: it opens over Settings, reaches the
+/// keyboard sheet, and a note command returns to Notes with its form ready.
+#[gpui::test]
+fn command_palette_works_from_settings_and_reaches_shortcuts(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-settings");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("settings");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_none(),
+        "Settings is on screen"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "the palette still opens over Settings"
+    );
+    cx.simulate_input("keyboard shortcuts");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "shortcut-sheet-card").is_some(),
+        "the Keyboard shortcuts command opens the sheet"
+    );
+    assert!(
+        bounds(cx, "command-card").is_none(),
+        "the closed palette does not sit under the sheet"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "shortcut-sheet-card").is_none(),
+        "Escape closes the sheet"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_input("new note");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "New note brings Notes back"
+    );
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "New note opens the form"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// New note brings back a hidden list before opening its form: the form lives
+/// in the list pane, so focusing it while the pane is gone would type into a
+/// control nobody can see.
+#[gpui::test]
+fn new_note_command_reveals_the_hidden_list(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-commands-hidden-list");
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-\\");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_none(),
+        "the list starts hidden"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "command-card").is_some(),
+        "the command palette opens without the list"
+    );
+    cx.simulate_input("new note");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_some(),
+        "New note reveals the list"
+    );
+    assert!(
+        bounds(cx, "note-create-form").is_some(),
+        "the form is visible in the revealed list"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn recent_order_survives_a_relaunch(cx: &mut TestAppContext) {
     let _guard = hold_home();
