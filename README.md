@@ -59,7 +59,9 @@ needs the usual Wayland/Vulkan development packages.
   in the app's own recovery folder, and Settings → Recovered buffers lists
   what is there, with a read-only preview so you can copy it back.
 - **Keyboard-first**: `Ctrl+Shift+E` focuses the tree, `Ctrl+P` quick-opens any
-  note (every match, not a short list), `Ctrl+Shift+K` jumps to the search
+  note (every match, not a short list) and offers one explicit Create row for
+  an unmatched name in the folder `Ctrl+N` would use; `Ctrl+Enter` opens the
+  selected quick-open row in a new tab. `Ctrl+Shift+K` jumps to the search
   field from anywhere — including the editor, where plain `Ctrl+K` is the
   insert-link shortcut — `Ctrl+Shift+F` opens the full search results,
   `Ctrl+Shift+B` toggles the outline and backlinks panel, and `Ctrl+/` opens

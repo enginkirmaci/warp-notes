@@ -37,6 +37,35 @@ pub(super) struct PaletteRow {
     relative_spans: Vec<std::ops::Range<usize>>,
 }
 
+/// The one explicit create action quick open offers for a name the loaded
+/// store does not hold. The file name is already sanitized; the title is what
+/// the row shows, and the folder is the one Ctrl+N would have prefilled.
+#[derive(Clone, Debug)]
+struct PaletteCreate {
+    file_name: String,
+    title: String,
+    folder: PathBuf,
+    folder_label: String,
+}
+
+/// One row the quick-open card can draw: an existing note, or the create
+/// action for an unmatched query. The create row is always last.
+#[derive(Clone, Debug)]
+enum PaletteSlot {
+    Note(PaletteRow),
+    Create(PaletteCreate),
+}
+
+/// The note's stem without a Markdown extension, in any letter case.
+fn note_title(file_name: &str) -> &str {
+    let start = file_name.len().saturating_sub(3);
+    if file_name.is_char_boundary(start) && file_name[start..].eq_ignore_ascii_case(".md") {
+        &file_name[..start]
+    } else {
+        file_name
+    }
+}
+
 /// The "Move to folder…" card: the entry being moved, and the scope folder
 /// whose descendants it may move into. Its rows are the folders of the tree
 /// already in hand, so the card never re-walks the store to fill itself.
@@ -326,14 +355,16 @@ impl NotesPage {
         cx.notify();
     }
 
-    /// What the card lists right now, and the query that shaped it.
+    /// What the card lists right now: note rows ranked by the query, plus the
+    /// one explicit Create slot for a name the loaded store does not hold.
     ///
     /// A typed query is not capped: a user who typed a word is looking for one
     /// note, and the thirteenth match has to be reachable. A resting card
     /// stops at [`PALETTE_RESTING_ROWS`] because it is a glance at what you
     /// touched last — the footer says how many more a query would find.
-    pub(super) fn palette_matches(&self, cx: &App) -> (Vec<PaletteRow>, String) {
-        let query = self.palette_input.read(cx).value().trim().to_lowercase();
+    fn palette_slots(&self, cx: &App) -> (Vec<PaletteSlot>, String) {
+        let raw = self.palette_input.read(cx).value().trim().to_string();
+        let query = raw.to_lowercase();
         if query.is_empty() {
             let rows = self
                 .palette_items
@@ -341,6 +372,7 @@ impl NotesPage {
                 .take(PALETTE_RESTING_ROWS)
                 .cloned()
                 .map(PaletteRow::unmarked)
+                .map(PaletteSlot::Note)
                 .collect();
             return (rows, query);
         }
@@ -374,14 +406,51 @@ impl NotesPage {
                 .cmp(&left.0)
                 .then_with(|| left.1.item.relative.cmp(&right.1.item.relative))
         });
-        (rows.into_iter().map(|(_, row)| row).collect(), query)
+        let mut slots: Vec<PaletteSlot> = rows
+            .into_iter()
+            .map(|(_, row)| PaletteSlot::Note(row))
+            .collect();
+        if let Some(create) = self.palette_create(&raw) {
+            slots.push(PaletteSlot::Create(create));
+        }
+        (slots, query)
+    }
+
+    /// The one explicit create action for an unmatched query. The file name is
+    /// sanitized before it is shown; an existing note with that file name
+    /// anywhere in the loaded store wins instead of offering a second copy.
+    fn palette_create(&self, raw: &str) -> Option<PaletteCreate> {
+        let file_name = notes_core::sanitize_entry_name(raw, true)?;
+        let folded = file_name.to_lowercase();
+        if self.palette_items.iter().any(|item| {
+            item.path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase() == folded)
+        }) {
+            return None;
+        }
+        let folder = self.create_folder_target();
+        let relative = store_relative(&self.store_root, &folder);
+        Some(PaletteCreate {
+            title: note_title(&file_name).to_string(),
+            file_name,
+            folder,
+            folder_label: if relative.is_empty() {
+                "the store root".to_string()
+            } else {
+                relative
+            },
+        })
     }
 
     pub(super) fn palette_rows(&self, cx: &App) -> Vec<PaletteItem> {
-        self.palette_matches(cx)
+        self.palette_slots(cx)
             .0
             .into_iter()
-            .map(|row| row.item)
+            .filter_map(|slot| match slot {
+                PaletteSlot::Note(row) => Some(row.item),
+                PaletteSlot::Create(_) => None,
+            })
             .collect()
     }
 
@@ -394,7 +463,7 @@ impl NotesPage {
         key: list_nav::ListKey,
         cx: &mut Context<Self>,
     ) {
-        let count = self.palette_rows(cx).len();
+        let count = self.palette_slots(cx).0.len();
         if count == 0 {
             return;
         }
@@ -412,14 +481,7 @@ impl NotesPage {
     }
 
     pub(super) fn open_palette_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.palette_rows(cx);
-        let index = self.palette_selected.min(rows.len().saturating_sub(1));
-        let Some(item) = rows.get(index).cloned() else {
-            return;
-        };
-        self.palette_selected = index;
-        self.palette_open = false;
-        self.open_note_anywhere(item.path, window, cx);
+        self.open_palette_selected_with(false, window, cx);
     }
 
     pub(super) fn open_palette_selected_in_new_tab(
@@ -427,14 +489,61 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.palette_rows(cx);
-        let index = self.palette_selected.min(rows.len().saturating_sub(1));
-        let Some(item) = rows.get(index).cloned() else {
+        self.open_palette_selected_with(true, window, cx);
+    }
+
+    fn open_palette_selected_with(
+        &mut self,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (slots, _) = self.palette_slots(cx);
+        let index = self.palette_selected.min(slots.len().saturating_sub(1));
+        let Some(slot) = slots.into_iter().nth(index) else {
             return;
         };
         self.palette_selected = index;
-        self.palette_open = false;
-        self.open_note_anywhere_in_new_tab(item.path, window, cx);
+        match slot {
+            PaletteSlot::Note(row) => {
+                self.palette_open = false;
+                if new_tab {
+                    self.open_note_anywhere_in_new_tab(row.item.path, window, cx);
+                } else {
+                    self.open_note_anywhere(row.item.path, window, cx);
+                }
+            }
+            PaletteSlot::Create(create) => {
+                self.create_note_from_palette(create, new_tab, window, cx)
+            }
+        }
+    }
+
+    /// Writes the note named by a quick-open Create row and opens it. A
+    /// collision or an unusable name leaves the card up with its error so the
+    /// query can be corrected; only a successful create closes the card.
+    fn create_note_from_palette(
+        &mut self,
+        create: PaletteCreate,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.notes_root();
+        match notes_core::create_note(&root, &create.folder, &create.file_name) {
+            Ok(path) => {
+                self.palette_open = false;
+                if new_tab {
+                    self.open_note_anywhere_in_new_tab(path, window, cx);
+                } else {
+                    self.open_note_anywhere(path, window, cx);
+                }
+            }
+            Err(err) => {
+                self.notice(cx, NoticeKind::Error, &format!("note create failed: {err}"));
+                cx.notify();
+            }
+        }
     }
 
     /// The row menu's "Move to folder…": a keyboard-first card over the
@@ -869,8 +978,12 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let (rows, query) = self.palette_matches(cx);
-        let row_count = rows.len();
+        let (slots, query) = self.palette_slots(cx);
+        let row_count = slots.len();
+        let note_count = slots
+            .iter()
+            .filter(|slot| matches!(slot, PaletteSlot::Note(_)))
+            .count();
         let selected = self.palette_selected.min(row_count.saturating_sub(1));
         self.palette_selected = selected;
         // the resting card is capped by design; a typed query is not. The
@@ -878,7 +991,7 @@ impl NotesPage {
         // both, and `total` is every note this open offered.
         let total = self.palette_items.len();
         let footer = if query.is_empty() {
-            if total > row_count {
+            if total > note_count {
                 format!(
                     "Enter to open · Esc to close · pinned and recent first · \
                      type to search all {total} {}",
@@ -887,19 +1000,26 @@ impl NotesPage {
             } else {
                 "Enter to open · Esc to close · pinned and recent first".to_string()
             }
+        } else if note_count == 0 && row_count > 0 {
+            "Enter to create · Esc to close · no notes match".to_string()
         } else if row_count == 0 {
             "Enter to open · Esc to close · no notes match".to_string()
+        } else if row_count > note_count {
+            format!(
+                "Enter to open or create · Esc to close · {note_count} {} matching \"{query}\"",
+                note_word(note_count)
+            )
         } else {
             format!(
                 "Enter to open · Esc to close · {} {} matching \"{query}\"",
-                row_count,
-                note_word(row_count)
+                note_count,
+                note_word(note_count)
             )
         };
         // `uniform_list` lays out only the rows on screen: a typed query over
         // a big store renders a viewport, not every match, and the keyboard
         // scrolls the selection into view.
-        let list: gpui::AnyElement = if rows.is_empty() {
+        let list: gpui::AnyElement = if slots.is_empty() {
             div()
                 .px_2()
                 .py_4()
@@ -908,14 +1028,21 @@ impl NotesPage {
                 .child("No notes.")
                 .into_any_element()
         } else {
-            let rows = Rc::new(rows);
+            let slots = Rc::new(slots);
             let visible = row_count.min(PALETTE_VISIBLE_ROWS);
             uniform_list(
                 SharedString::from("palette-rows"),
                 row_count,
                 cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                     range
-                        .map(|index| this.render_palette_row(&rows[index], index, window, cx))
+                        .map(|index| match &slots[index] {
+                            PaletteSlot::Note(row) => {
+                                this.render_palette_row(row, index, window, cx)
+                            }
+                            PaletteSlot::Create(create) => {
+                                this.render_palette_create_row(create, index, window, cx)
+                            }
+                        })
                         .collect()
                 }),
             )
@@ -1110,6 +1237,69 @@ impl NotesPage {
                         .debug_selector(move || marked_selector.clone()),
                 )
             })
+            .into_any_element()
+    }
+
+    /// One quick-open Create row: the action on the first line, the folder it
+    /// lands in on the second. It is the last row of the list and shares the
+    /// note row's fixed height, so the list's uniform-row maths stays intact.
+    fn render_palette_create_row(
+        &mut self,
+        create: &PaletteCreate,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let selected = index == self.palette_selected;
+        let title_text = format!("Create \"{}\"", create.title);
+        let folder_text = format!("in {}", create.folder_label);
+        let title = PaletteRow::marked_text(
+            window,
+            &title_text,
+            &[],
+            theme::font_body(),
+            theme::accent_ink(),
+        );
+        let folder = PaletteRow::marked_text(
+            window,
+            &folder_text,
+            &[],
+            theme::font_meta(),
+            theme::text_faint(),
+        );
+        let a11y = format!("Create note {} in {}", create.title, create.folder_label);
+        let create = create.clone();
+        div()
+            .id(("palette-create", index as u64))
+            .debug_selector(|| "palette-create".into())
+            .a11y_button(a11y)
+            .cursor_pointer()
+            .rounded(px(6.))
+            .px_2()
+            .h(px(palette_row_height()))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .when(selected, |row| row.bg(theme::raised()))
+            .hover(|row| row.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.palette_selected = index;
+                this.create_note_from_palette(create.clone(), false, window, cx);
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "palette-create-title".into())
+                    .w_full()
+                    .min_w_0()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "palette-create-folder".into())
+                    .w_full()
+                    .min_w_0()
+                    .child(folder),
+            )
             .into_any_element()
     }
 }

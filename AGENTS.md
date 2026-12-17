@@ -145,6 +145,18 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   notes and reruns an active query. A new term clears the previous hits until
   its walk lands; a programmatic clear bumps the generation so an in-flight
   walk cannot repopulate the field.
+- **Quick open creates only on an explicit row.** A non-empty query with no
+  existing note file name (case-insensitive, anywhere in the loaded store)
+  appends one `Create "<name>" in <folder>` slot after every match. The name is
+  sanitized; the folder is `create_folder_target()` — the tree cursor's folder,
+  else the open note's, else the scope root. The row writes through
+  `notes_core::create_note`, then opens the note; an exact existing name
+  suppresses it. `palette_slots` is the single ordered source for drawing,
+  selection and Enter; `palette_rows` and the probe still return notes only.
+  Selection indexes slots, not that note-only list, so the last Create row has
+  to be accounted for when mapping a probe index back. Arrows/End include the
+  Create row, and `Ctrl+Enter` opens the new note in a new tab. A failed create
+  leaves the card up with its toast. The form stays for folder/template choices.
 - **A modal card owns the keyboard; a popover menu does not.** While a card is
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a

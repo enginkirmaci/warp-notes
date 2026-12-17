@@ -5,7 +5,7 @@ use crate::notes_store as notes_core;
 use crate::{templates, theme};
 use gpui::prelude::*;
 use gpui::{Context, MouseButton, Window, anchored, div, point, px};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::dialogs::menu_item;
 use super::{NotesPage, NoticeKind};
@@ -103,13 +103,11 @@ impl NotesPage {
         )
     }
 
-    /// The folder a new note lands in when the form's folder field stays
-    /// untouched, relative to the pinned scope: the tree cursor's folder when
-    /// it sits on one, else the open note's folder, else the scope root. The
-    /// address bar of the create form, in the same units `new_note_here`
-    /// writes into it, so Ctrl+N lands where the user is looking instead of
-    /// always at the root.
-    pub(super) fn create_folder_prefill(&self) -> String {
+    /// The folder a new note lands in: the tree cursor's folder when it sits
+    /// on one, else the open note's folder, else the scope root. A cursor or
+    /// note outside the scope falls back to the root; `create_note` refuses to
+    /// leave it anyway.
+    pub(super) fn create_folder_target(&self) -> PathBuf {
         let root = self.notes_root();
         let folder = self
             .tree_cursor
@@ -122,16 +120,19 @@ impl NotesPage {
                     .and_then(|path| path.parent())
                     .map(Path::to_path_buf)
             });
-        // a cursor or a note outside the scope cannot be named relative to it
-        // and `create_note` refuses to leave the root anyway, so that case
-        // falls back to the scope root the empty field already means
         folder
-            .and_then(|folder| {
-                folder
-                    .strip_prefix(&root)
-                    .ok()
-                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-            })
+            .filter(|folder| folder.starts_with(&root))
+            .unwrap_or(root)
+    }
+
+    /// The folder a new note lands in, relative to the pinned scope, in the
+    /// units the create form's address bar and `new_note_here` write. Ctrl+N
+    /// lands where the user is looking instead of always at the root.
+    pub(super) fn create_folder_prefill(&self) -> String {
+        let root = self.notes_root();
+        self.create_folder_target()
+            .strip_prefix(&root)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default()
     }
 

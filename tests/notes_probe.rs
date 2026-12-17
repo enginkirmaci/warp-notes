@@ -3272,6 +3272,327 @@ fn quick_open_filters_and_opens_a_note(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// An unmatched quick-open query is still a way into a new note: one explicit
+/// Create row, in the folder Ctrl+N would have prefilled, opens the fresh note
+/// with the keyboard already in the editor.
+#[gpui::test]
+fn quick_open_creates_a_note_in_the_open_notes_folder(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-create");
+    let alpha = home.join("notes/projects/alpha");
+    let meetings = alpha.join("meetings");
+    std::fs::create_dir_all(&meetings).unwrap();
+    let open = meetings.join("standup.md");
+    std::fs::write(&open, "# standup\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(open.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "weekly sync");
+    assert!(
+        bounds(cx, "palette-create").is_some(),
+        "an unmatched query offers one explicit Create row"
+    );
+    click(cx, "palette-create");
+
+    let created = meetings.join("weekly sync.md");
+    assert!(
+        created.is_file(),
+        "the Create row writes in the open note's folder: {created:?}"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created),
+        "the created note opens in the editor"
+    );
+    assert!(
+        bounds(cx, "palette-card").is_none(),
+        "creating a note closes quick open"
+    );
+
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let value = page.read(cx).editor_value(cx);
+        assert!(
+            value.starts_with('x'),
+            "the keyboard lands in the new note's body: {value:?}"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Create row follows every note match, so the keyboard can walk past the
+/// matches and Enter makes the new note instead of opening one of them.
+#[gpui::test]
+fn quick_open_create_row_follows_matches_and_opens_from_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-create-last");
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("weekly.md"), "# Weekly\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "week");
+    assert!(
+        bounds(cx, "palette-row-0").is_some(),
+        "the existing weekly note is a match"
+    );
+    assert!(
+        bounds(cx, "palette-create").is_some(),
+        "an unmatched name still offers the Create row"
+    );
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.palette_selected_for_probe()),
+        1,
+        "the Create row is after the note match"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let created = alpha.join("week.md");
+    assert!(created.is_file(), "Enter on Create wrote {created:?}");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created)
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An exact existing name is an open, not a second copy — even when the note
+/// lives outside the pinned repo and quick open had to drop the pin.
+#[gpui::test]
+fn quick_open_does_not_offer_to_recreate_an_existing_name(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-existing");
+    let beta = home.join("notes/projects/beta/beta.md");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "beta");
+    assert!(
+        bounds(cx, "palette-row-0").is_some(),
+        "the existing beta note is listed"
+    );
+    assert!(
+        bounds(cx, "palette-create").is_none(),
+        "an existing name must not offer a second note"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(beta),
+        "Enter opens the existing note"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A query that leaves no usable file name has nothing to create: no row, no
+/// file, and Enter does not invent one.
+#[gpui::test]
+fn quick_open_offers_no_create_for_an_unusable_name(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-unusable");
+    let alpha = home.join("notes/projects/alpha");
+    let mut before: Vec<_> = std::fs::read_dir(&alpha)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    before.sort();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "...");
+    assert!(
+        bounds(cx, "palette-create").is_none(),
+        "dots alone sanitize to no note name"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let mut after: Vec<_> = std::fs::read_dir(&alpha)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    after.sort();
+    assert_eq!(
+        after, before,
+        "Enter with no usable name must not write a note"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A file that lands between the Create row and Enter is a refusal, not an
+/// overwrite: the card stays up with its toast and the file on disk is left
+/// exactly as it was.
+#[gpui::test]
+fn quick_open_create_failure_keeps_the_card_and_the_file(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-create-race");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "race");
+    assert!(
+        bounds(cx, "palette-create").is_some(),
+        "the Create row was offered"
+    );
+    let raced = alpha.join("race.md");
+    std::fs::write(&raced, "# on disk\n").unwrap();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "palette-card").is_some(),
+        "a failed create leaves the card up so the query can be corrected"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&raced).unwrap(),
+        "# on disk\n",
+        "the existing file is never clobbered"
+    );
+    let toast = page
+        .read_with(cx, |page, _| page.notice_text_for_probe())
+        .unwrap_or_default();
+    assert!(
+        toast.contains("already exists"),
+        "the failure says why: {toast:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Quick open's Ctrl+Enter is the new-tab form for both kinds of row: a
+/// freshly created note joins the strip like any other open.
+#[gpui::test]
+fn ctrl_enter_creates_a_quick_open_note_in_a_new_tab(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-palette-create-tab");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    click(cx, "note-item-note.md");
+    cx.simulate_keystrokes("ctrl-p");
+    set_palette(cx, &page, "fresh");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let created = alpha.join("fresh.md");
+    assert!(created.is_file(), "Ctrl+Enter wrote {created:?}");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![alpha.join("note.md"), created.clone()],
+        "the new note opens in a tab of its own"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created)
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui::test]
 fn recent_order_survives_a_relaunch(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -6334,15 +6655,16 @@ fn quick_open_reaches_a_match_past_the_twelfth_row(cx: &mut TestAppContext) {
         "the selected thirteenth row is rendered, not clipped out of the list",
     );
 
-    // End reaches the last match, and Enter opens the row it is on.
+    // End reaches the last row: the explicit Create action now follows every
+    // match, so the notes keep their order and the create stays last.
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
     draw(cx);
-    let last_index = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx).len() - 1);
+    let last_index = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx).len());
     assert_eq!(
         page.read_with(cx, |page, _| page.palette_selected_for_probe()),
         last_index,
-        "End goes to the last match",
+        "End goes to the Create row after the last match",
     );
     cx.simulate_keystrokes("home");
     cx.run_until_parked();
