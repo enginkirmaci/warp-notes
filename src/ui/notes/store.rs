@@ -467,6 +467,7 @@ impl NotesPage {
                             self.conflict = false;
                             self.editor
                                 .update(cx, |state, cx| state.set_value(text, window, cx));
+                            self.cancel_link_completion(cx);
                             reloaded = true;
                             self.notice(cx, NoticeKind::Info, "note reloaded from disk");
                         }

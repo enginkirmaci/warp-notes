@@ -41,6 +41,9 @@ pub const TRASH_WIDTH: f32 = 620.;
 /// The Ctrl+P quick-open card.
 pub const PALETTE_WIDTH: f32 = 580.;
 
+/// The `[[` note-completion popup inside the editor.
+pub const LINK_COMPLETION_WIDTH: f32 = 420.;
+
 /// The right-hand Outline/Backlinks panel.
 pub const CONTEXT_WIDTH: f32 = 260.;
 

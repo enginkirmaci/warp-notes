@@ -27,6 +27,7 @@ use warpui_kit_markdown::{LiveEditorEvent, LiveEditorState};
 mod commands;
 mod dialogs;
 mod editor;
+mod link_completion;
 mod notices;
 mod palette;
 mod probe;
@@ -42,6 +43,9 @@ mod util;
 use commands::CommandPaletteMode;
 use dialogs::{EDITOR_SHORTCUTS, PromptState, RowMenu, TREE_SHORTCUTS, TabMenu, WRITING_SHORTCUTS};
 use editor::{Backlink, ContextTab, Heading, TextStats};
+use link_completion::{
+    LinkCompletionAccept, LinkCompletionDismiss, LinkCompletionDown, LinkCompletionUp,
+};
 use palette::{FOLDER_PICKER_ROW_PAD, FolderPicker, PALETTE_ROW_PAD, PaletteItem};
 use templates::{CreateMenu, TemplateMenu};
 use titlebar::{Notice, OpenTab, collect_note_names};
@@ -287,6 +291,16 @@ pub struct NotesPage {
     refresh_generation: u32,
     /// The tree changed: the editor's wikilinks need the new note names.
     note_names_stale: bool,
+    /// The note titles the `[[` picker filters against, rebuilt with the
+    /// editor's note-name set whenever the tree moves.
+    link_candidates: Vec<PaletteItem>,
+    /// An open `[[target` at the caret: its opening byte, the typed query
+    /// (the selection resets when this changes), and the escape suppression
+    /// that keeps one dismissed link from popping back up on the next key.
+    link_completion_anchor: Option<usize>,
+    link_completion_suppressed: Option<usize>,
+    link_completion_query: String,
+    link_completion_selected: usize,
     /// Bumped by every rename's link pass. The pass walks the whole scope on
     /// the background executor; only the newest one may report, so a second
     /// rename never lands the first one's count over it.
@@ -583,6 +597,15 @@ impl NotesPage {
         let notes_scope = launch.repo_scope.clone();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all notes…"));
         let editor = cx.new(|cx| LiveEditorState::new(window, cx).placeholder("# Title"));
+        // Must follow the editor's own bindings for the `LiveEditor` context:
+        // at equal depth the later registration is what claims the key, and
+        // the picker propagates whenever it has nothing to accept.
+        link_completion::ensure_keys_bound(cx);
+        let editor_focus = editor.read(cx).focus_handle().clone();
+        cx.on_blur(&editor_focus, window, |this, _, cx| {
+            this.cancel_link_completion(cx);
+        })
+        .detach();
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in note…"));
         cx.subscribe(&find, |this, field, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -650,7 +673,10 @@ impl NotesPage {
             |this, _, event: &LiveEditorEvent, window, cx| match event {
                 LiveEditorEvent::OpenUrl(url) => cx.open_url(url),
                 LiveEditorEvent::OpenNote(target) => this.follow_link(target, window, cx),
-                LiveEditorEvent::Change => this.schedule_autosave(cx),
+                LiveEditorEvent::Change => {
+                    this.schedule_autosave(cx);
+                    this.observe_link_completion(cx);
+                }
             },
         )
         .detach();
@@ -788,6 +814,11 @@ impl NotesPage {
             sync_tree_loads: 0,
             refresh_generation: 0,
             note_names_stale: true,
+            link_candidates: Vec::new(),
+            link_completion_anchor: None,
+            link_completion_suppressed: None,
+            link_completion_query: String::new(),
+            link_completion_selected: 0,
             link_rewrite_generation: 0,
             rename_pending: None,
             expanded,
@@ -1050,6 +1081,7 @@ impl Render for NotesPage {
             collect_note_names(&self.tree, &mut names);
             self.editor
                 .update(cx, |state, cx| state.set_note_names(names, cx));
+            self.cache_link_candidates();
         }
         // value() hands out a SharedString (a refcount bump); the per-frame
         // work below stays allocation-free on &str so a long note does not
@@ -1295,6 +1327,30 @@ impl Render for NotesPage {
                     cx.notify();
                 }
             }))
+            // The `[[` picker claims the editor's keys only while it has a
+            // row to move or accept. Propagating puts the editor's own Enter,
+            // Tab, Escape and arrow actions back in line, so an ordinary
+            // note still behaves exactly as the kit bound it.
+            .on_action(cx.listener(|this, _: &LinkCompletionUp, _window, cx| {
+                if !this.link_completion_up(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LinkCompletionDown, _window, cx| {
+                if !this.link_completion_down(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LinkCompletionAccept, window, cx| {
+                if !this.link_completion_accept(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LinkCompletionDismiss, _window, cx| {
+                if !this.link_completion_dismiss(cx) {
+                    cx.propagate();
+                }
+            }))
             .child(self.render_titlebar(window, cx))
             .child(
                 div()
@@ -1309,6 +1365,11 @@ impl Render for NotesPage {
                     .child(self.render_body(dirty, window, cx)),
             )
             .relative();
+        // The inline `[[` picker hangs over the editor but under the modal
+        // layer and the row menus added below.
+        if let Some(popup) = self.render_link_completion(window, cx) {
+            root = root.child(popup);
+        }
         // the search results float over the panes, under the title bar field
         if !self.search_results_open
             && let Some(popup) = self.render_search_popup(window, cx)

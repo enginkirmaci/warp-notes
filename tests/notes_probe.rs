@@ -11288,3 +11288,418 @@ fn a_scope_change_walks_the_tree_off_the_frame(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+fn link_probe_home(prefix: &str) -> PathBuf {
+    let home = temp_home(prefix);
+    let alpha = home.join("notes/projects/alpha");
+    std::fs::write(alpha.join("link.md"), "Before ").unwrap();
+    std::fs::write(alpha.join("pineapple.md"), "Pineapple\n").unwrap();
+    std::fs::write(alpha.join("mango.md"), "Mango\n").unwrap();
+    home
+}
+
+fn open_link_probe(
+    cx: &mut TestAppContext,
+    home: &std::path::Path,
+) -> (gpui::WindowHandle<NotesPage>, gpui::Entity<NotesPage>) {
+    open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(home.join("notes/projects/alpha/link.md")),
+            whole_store: false,
+        },
+    )
+}
+
+fn set_editor_caret(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>, byte: usize) {
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| editor.set_selected_range(byte..byte, cx));
+    });
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)));
+    cx.run_until_parked();
+}
+
+fn set_editor_caret_at_end(cx: &mut VisualTestContext, page: &gpui::Entity<NotesPage>) {
+    let end = page.read_with(cx, |page, cx| page.editor_value(cx).len());
+    set_editor_caret(cx, page, end);
+}
+
+fn draw_twice(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+}
+
+/// `[[` opens the link picker at the caret, the typed target narrows it, and
+/// Enter replaces the whole auto-paired link with one undoable edit. The card
+/// is anchored below the caret rather than parked at the window corner.
+#[gpui::test]
+fn bracket_suggestions_filter_and_insert_a_note_link(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-insert");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_some(),
+        "typing [[ opens note suggestions at the caret"
+    );
+    assert!(
+        bounds(cx, "link-completion-create").is_none(),
+        "an empty target offers no Create row"
+    );
+
+    cx.simulate_input("pin");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_some(),
+        "typing the target keeps the picker up"
+    );
+    assert!(
+        bounds(cx, "link-completion-create").is_some(),
+        "a partial unmatched target also offers Create"
+    );
+    let card = bounds(cx, "link-completion-card").expect("the picker card");
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    let caret = page.read_with(cx, |page, cx| page.editor_selected_range(cx).end);
+    let caret_bounds = cx
+        .update(|_, cx| editor.read(cx).range_to_bounds(&(caret..caret)))
+        .expect("the caret has layout bounds");
+    assert!(
+        card.origin.y > caret_bounds.origin.y,
+        "the picker hangs below the caret, not at the window origin: \
+         card {card:?}, caret {caret_bounds:?}"
+    );
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "accepting the suggestion closes the picker"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[pineapple]]",
+        "Enter replaces the whole auto-paired link, not just the typed prefix"
+    );
+
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[pin]]",
+        "the completed link is one undoable editor edit"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn exact_link_target_does_not_offer_create(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-exact");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[pineapple");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-note-0").is_some(),
+        "the existing note is offered"
+    );
+    assert!(
+        bounds(cx, "link-completion-create").is_none()
+            && bounds(cx, "link-completion-create-open").is_none(),
+        "an exact file name is not offered as a second copy"
+    );
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[pineapple]]",
+        "Tab accepts the selected suggestion and consumes the indent"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The picker is keyboard-first, but its rows are ordinary click targets: a
+/// pointer pick inserts the same link and hands the caret back to the editor.
+#[gpui::test]
+fn clicking_a_link_suggestion_accepts_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-click");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[man");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(bounds(cx, "link-completion-card").is_some());
+    click_str(cx, "link-completion-note-0");
+    draw_twice(cx);
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[mango]]",
+        "clicking the picker's row inserts that note"
+    );
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "the picker closes after a pointer pick"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn creating_from_a_link_keeps_the_current_note(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-create");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[fresh idea");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-create").is_some()
+            && bounds(cx, "link-completion-create-open").is_some(),
+        "a new target offers both explicit create actions"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+
+    let created = home.join("notes/projects/alpha").join("fresh idea.md");
+    assert!(
+        created.is_file(),
+        "Enter on Create writes the note beside the current one"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(home.join("notes/projects/alpha/link.md")),
+        "Create leaves the current note open"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[fresh idea]]",
+        "the accepted link is in the current buffer"
+    );
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "the picker closes after creating a note"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn creating_and_opening_from_a_link_opens_the_new_note(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-create-open");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[fresh open");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-create-open").is_some(),
+        "the second create row is on screen"
+    );
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+
+    let created = home.join("notes/projects/alpha").join("fresh open.md");
+    assert!(created.is_file(), "Create and open wrote the note");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        Some(created),
+        "Create and open switches to the new note"
+    );
+    let source = std::fs::read_to_string(home.join("notes/projects/alpha/link.md")).unwrap();
+    assert!(
+        source.contains("Before [[fresh open]]"),
+        "the source note saved the link before switching: {source:?}"
+    );
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "the picker is gone after the switch"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A collision that appeared after the row was built must not overwrite the
+/// file or drop the picker: the same explicit-create contract quick open has.
+#[gpui::test]
+fn a_failed_link_create_keeps_the_picker_and_the_existing_file(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-create-failure");
+    let alpha = home.join("notes/projects/alpha");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[fresh idea");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-create").is_some(),
+        "the row was offered before the file existed"
+    );
+    let raced = alpha.join("fresh idea.md");
+    std::fs::write(&raced, "existing\n").unwrap();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert_eq!(
+        std::fs::read_to_string(&raced).unwrap(),
+        "existing\n",
+        "the failed create left the file that won the race alone"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[fresh idea]]",
+        "the rejected link was not accepted into the note"
+    );
+    assert!(
+        bounds(cx, "link-completion-card").is_some(),
+        "a failed create leaves the picker up to try another row"
+    );
+    let notice = page.read_with(cx, |page, _| page.notice_text_for_probe());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.contains("note create failed")),
+        "the failure is visible: {notice:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Escape closes the picker without touching the text; the same link does not
+/// pop back open on the next character. Leaving it and typing a new `[[`
+/// still works because the suppressed start was cleared with the old link.
+#[gpui::test]
+fn escape_dismisses_link_suggestions_without_reopening(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = link_probe_home("warpnotes-probe-link-escape");
+    let (handle, page) = open_link_probe(cx, &home);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret_at_end(cx, &page);
+    draw_twice(cx);
+
+    cx.simulate_input("[[pin");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(bounds(cx, "link-completion-card").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "Escape closes the picker"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[pin]]",
+        "Escape leaves the typed brackets alone"
+    );
+
+    cx.simulate_input("e");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "the dismissed link does not reopen on its next character"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_value(cx)),
+        "Before [[pine]]"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn link_suggestions_stay_out_of_code_blocks(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-link-code");
+    let code = home.join("notes/projects/alpha/code.md");
+    std::fs::write(&code, "```\n\n```\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(code),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    draw_twice(cx);
+    set_editor_caret(cx, &page, 4);
+    draw_twice(cx);
+
+    cx.simulate_input("[[");
+    cx.run_until_parked();
+    draw_twice(cx);
+    assert!(
+        bounds(cx, "link-completion-card").is_none(),
+        "the live editor does not offer notes while the caret is in a code block"
+    );
+    assert!(
+        page.read_with(cx, |page, cx| page.editor_value(cx))
+            .contains("[["),
+        "the brackets were still typed into the code"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

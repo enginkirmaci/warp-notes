@@ -72,6 +72,14 @@ needs the usual Wayland/Vulkan development packages.
   shortcut beside it. Commands that need an open note stay out of the list
   until one is open; "New from template…" turns the same card into the
   template picker.
+- **Link completion in the editor**: typing `[[` starts a small picker at the
+  caret for the notes this window can link to. Typing narrows it; `Enter`,
+  `Tab` or a click replaces the whole auto-paired link with `[[target]]` as
+  one undoable edit, and Escape dismisses it. When no note has the typed name,
+  the picker offers **Create** (writes the note beside the open one and leaves
+  you in the current note) and **Create and open**. Code blocks, inline code
+  and comments never suggest; neither does the alias/heading side of an
+  existing link or an embed (`![[…]]`).
 - **Tabs** under the titlebar: a single click previews, a double click keeps,
   and a middle click opens a note in a tab of its own. `Ctrl+Shift+T` reopens
   the tab you just closed (one window's last ten), and a tab comes back to the

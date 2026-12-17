@@ -174,6 +174,26 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   else the page/list focus. `overlay_owns_screen` and `close_top_overlay`
   include the card. No recent-command list or visible mouse entry yet; the
   first set stays curated.
+- **`[[` in the live editor completes note targets from the window's scope.**
+  `src/ui/notes/link_completion.rs` owns the picker, the pure `link_context_at`
+  shape, the code/comment guard and the create target. It is app-only: the
+  keys are bound in the kit's existing `LiveEditor` context (the page owns the
+  actions and propagates them when the picker is down), and `range_to_bounds`
+  anchors the card at the caret, so the kit pin stays untouched. The editor
+  keeps focus; the card has no scrim and takes no focus. A plain `[[target`
+  before its closers opens it; code fences, inline code, comments, and links
+  with a `|`, `#` or `^` suffix (alias, heading, block ref) do not. Candidates
+  are the note names the editor already resolves against, cached with
+  `note_names_stale`; the current note is skipped and at most six matches
+  show. A target with no exact file name appends `Create "<name>"` and
+  `Create and open "<name>"` (sanitized, so the link text does not carry
+  separators); both write beside the open note, the first leaves that note
+  current, the second saves its new link and opens the created note. Escape
+  suppresses that link; a later edit outside it clears the suppression.
+  Enter/Tab replace the whole auto-paired link in one editor edit. When the
+  editor's frame is a keystroke behind, the picker asks for one more frame
+  rather than drawing at a stale caret. No alias, heading or embed completion
+  yet.
 - **A modal card owns the keyboard; a popover menu does not.** While a card is
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a
@@ -205,7 +225,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   hand and never touches the disk. The pinned scope keeps pin order and is
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
-  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,tabs,dialogs,`
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,link_completion,tabs,dialogs,`
   `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
   and `src/ui/notes/titlebar/` is a directory module of its own
   (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the
