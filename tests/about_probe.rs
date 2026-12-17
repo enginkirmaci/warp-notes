@@ -88,7 +88,8 @@ fn about_opens_on_notes_and_copies_the_selected_app(cx: &mut TestAppContext) {
 
 /// A sibling's `--version` is the only fact source the About list has for a
 /// binary this process did not compile, so the probe drives a real executable
-/// through `PATH` instead of trusting the detection path by inspection.
+/// through the suite's app registry instead of trusting the detection path by
+/// inspection.
 #[cfg(unix)]
 fn fake_binary(dir: &std::path::Path, name: &str, version_line: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -102,20 +103,38 @@ fn fake_binary(dir: &std::path::Path, name: &str, version_line: &str) {
         .expect("chmod the fake sibling");
 }
 
-/// Restores `PATH` when the probe leaves, panic included, so a sibling test
-/// cannot leak its scratch bin dir into the other probes in this binary.
+/// Points `HOME` at the scenario while the guard lives, so the registry read
+/// is the scenario's own `~/.warp/apps.json`, never the developer's.
 #[cfg(unix)]
-struct PathGuard(Option<std::ffi::OsString>);
+struct HomeSwap {
+    prior: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
 
 #[cfg(unix)]
-impl Drop for PathGuard {
+impl HomeSwap {
+    fn set(home: &std::path::Path) -> Self {
+        let prior = ["HOME", "USERPROFILE"]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect::<Vec<_>>();
+        for (key, _) in &prior {
+            // SAFETY: process-global env, serialized by HOME_LOCK
+            unsafe { std::env::set_var(key, home) };
+        }
+        Self { prior }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HomeSwap {
     fn drop(&mut self) {
-        // SAFETY: process-global env, restored inside the same test body and
-        // serialized by HOME_LOCK
-        unsafe {
-            match self.0.take() {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
+        for (key, value) in self.prior.drain(..) {
+            // SAFETY: process-global env, serialized by HOME_LOCK
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }
@@ -132,20 +151,26 @@ fn only_installed_siblings_are_listed(cx: &mut TestAppContext) {
     let home = temp_home("warpnotes-probe-about-installed");
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).expect("scratch bin dir");
+    let station = bin.join("warp-station");
     fake_binary(&bin, "warp-station", "Warp Station 9.9.9 (abc1234) · dev");
 
-    let original = std::env::var_os("PATH");
-    // The scratch bin is the whole PATH on purpose. A sibling is found next to
-    // `current_exe()` and on `PATH`, so keeping the real PATH would let any
-    // suite app installed on this machine answer `--version` and turn the
-    // "not installed" rows into found ones — the probe would then pass only on
-    // a bare runner.
-    let entries = vec![bin];
-    // SAFETY: process-global env, restored by the guard when the test ends
-    unsafe {
-        std::env::set_var("PATH", std::env::join_paths(entries).expect("join PATH"));
-    }
-    let _path = PathGuard(original);
+    // The registry names only the scratch station, and HOME is the scratch
+    // home on purpose: keeping the developer's `~/.warp/apps.json` would let
+    // any suite app installed on this machine answer `--version` and turn the
+    // "not installed" rows into found ones — the probe would then pass only
+    // on a bare runner. An absent registry entry never falls back to PATH.
+    let _home = HomeSwap::set(&home);
+    let registry = home.join(".warp");
+    std::fs::create_dir_all(&registry).expect("scratch registry dir");
+    std::fs::write(
+        registry.join("apps.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-station": station.to_string_lossy() },
+        })
+        .to_string(),
+    )
+    .expect("write the scratch app registry");
 
     let handle = cx.open_window(size(px(1400.), px(1000.)), |window, cx| {
         NotesPage::new(

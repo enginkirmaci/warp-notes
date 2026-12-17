@@ -223,6 +223,20 @@ fn open_page_sized(
     (handle, page.unwrap())
 }
 
+/// The output of a task the test has already run to completion, e.g. an
+/// `open_window` request after `run_until_parked`.
+fn ready<T: 'static>(task: gpui::Task<T>) -> T {
+    use std::future::Future as _;
+    let mut task = std::pin::pin!(task);
+    match task
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the task has not finished; run the executor first"),
+    }
+}
+
 #[gpui::test]
 fn repo_scope_up_button_tree_and_live_editor(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -6123,24 +6137,20 @@ fn remembered_window_rect_reopens_the_next_launch(cx: &mut TestAppContext) {
     fn open_at_launch_bounds(
         cx: &mut TestAppContext,
         launch: Launch,
-    ) -> (gpui::WindowHandle<NotesPage>, gpui::Entity<NotesPage>) {
+    ) -> (gpui::AnyWindowHandle, gpui::Entity<NotesPage>) {
         let bounds = cx.update(|cx| warp_notes::ui_prefs::launch_bounds(cx));
-        let mut page: Option<gpui::Entity<NotesPage>> = None;
-        let handle = cx.update(|cx| {
-            cx.open_window(
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
                 gpui::WindowOptions {
                     window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |window, cx| {
-                    let built = cx.new(|cx| NotesPage::new(launch.clone(), window, cx));
-                    page = Some(built.clone());
-                    built
-                },
+                cx,
+                move |window, cx| cx.new(|cx| NotesPage::new(launch, window, cx)),
             )
-            .unwrap()
         });
-        (handle, page.unwrap())
+        cx.run_until_parked();
+        ready(opening).expect("notes window opens")
     }
 
     let home = temp_home("warpnotes-probe-geometry");
@@ -6153,7 +6163,7 @@ fn remembered_window_rect_reopens_the_next_launch(cx: &mut TestAppContext) {
 
     // first launch, nothing remembered: the design's centred box
     let (handle, _page) = open_at_launch_bounds(cx, launch.clone());
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    let cx = VisualTestContext::from_window(handle, cx).into_mut();
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
     let fresh = cx.update(|window, _| window.bounds());
@@ -6203,7 +6213,7 @@ fn remembered_window_rect_reopens_the_next_launch(cx: &mut TestAppContext) {
         .expect("the poll and the close both wrote it");
     assert_eq!((restored.w, restored.h), (1240, 860));
     let (handle, _page) = open_at_launch_bounds(cx, launch);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    let cx = VisualTestContext::from_window(handle, cx).into_mut();
     cx.run_until_parked();
     cx.update(|window, cx| drop(window.draw(cx)));
     assert_eq!(

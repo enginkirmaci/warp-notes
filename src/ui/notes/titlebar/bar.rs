@@ -228,9 +228,9 @@ impl NotesPage {
                                 "Open Warp Station",
                             )
                             .on_click(|_, _, _| {
-                                // the bundle keeps every binary in one bin/:
-                                // resolve the sibling next to this one first,
-                                // PATH second, the way the About screen does
+                                // the suite's app registry is the one source of
+                                // truth for siblings; the kit asks the bundled
+                                // helper to repair a missing entry once
                                 if let Err(err) = warpui_kit_platform::sibling::open("warp-station")
                                 {
                                     tracing::warn!("could not launch warp-station: {err}");

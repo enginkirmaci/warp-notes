@@ -101,7 +101,7 @@ fn main() {
                 px(warp_notes::ui_prefs::MIN_WINDOW_W),
                 px(warp_notes::ui_prefs::MIN_WINDOW_H),
             );
-            let _ = gpui_kit::open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(min_size),
@@ -114,8 +114,9 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| NotesPage::new(launch, window, cx)),
-            );
+                move |window, cx| cx.new(|cx| NotesPage::new(launch, window, cx)),
+            )
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
