@@ -69,11 +69,11 @@ pub fn resolve_store_root(configured: &str) -> PathBuf {
     warpui_kit_platform::notes::resolve_store_root(configured, &default_store_root())
 }
 
-/// Resolve a `--note` launch argument (an absolute path — DevTools passes the
-/// search hit's — or one relative to the store root) to a note path, which
-/// must stay contained like every other store path. Relative paths may not
-/// traverse with `..`: a not-yet-existing target canonicalizes nowhere, so
-/// lexical containment alone cannot catch it.
+/// Resolve a `--note` launch argument (an absolute path — Warp Station passes
+/// the note it wants opened — or one relative to the store root) to a note
+/// path, which must stay contained like every other store path. Relative
+/// paths may not traverse with `..`: a not-yet-existing target canonicalizes
+/// nowhere, so lexical containment alone cannot catch it.
 pub fn resolve_note_in_store(store_root: &Path, requested: &Path) -> anyhow::Result<PathBuf> {
     if requested
         .components()

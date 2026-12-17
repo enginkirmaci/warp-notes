@@ -154,22 +154,18 @@ pub fn launch_bounds(cx: &App) -> Bounds<Pixels> {
 impl UiPrefs {
     /// Reads the prefs; a missing or unreadable file is simply the defaults,
     /// and a stored width outside the shell's bounds is clamped on load. A
-    /// pre-versioning file is imported once and rewritten with the version.
+    /// file this build cannot read (a newer schema, a pre-versioning or older
+    /// document, corrupt JSON) is logged and left alone, and runs on the
+    /// defaults.
     pub fn load() -> Self {
         let path = prefs_path();
         let store = Store::<UiPrefs>::new(path.clone()).preserving_unknown();
         match store.load() {
             Ok(prefs) => prefs.normalized(),
-            Err(err) if err.needs_import() => {
-                let prefs = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<UiPrefs>(&text).ok())
-                    .unwrap_or_default()
-                    .normalized();
-                let _ = store.save(&prefs);
-                prefs
+            Err(err) => {
+                tracing::warn!("could not read {}: {err}; using defaults", path.display());
+                Self::default()
             }
-            Err(_) => Self::default(),
         }
     }
 
@@ -289,7 +285,7 @@ mod tests {
     /// The prefs override is process-global; these tests take turns.
     static PREFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Every field round-trips, and an old file without the newer keys
+    /// Every field round-trips, and a document without the newer keys
     /// simply falls back to the defaults for them.
     #[test]
     fn prefs_round_trip_and_default_through_missing_fields() {
@@ -340,22 +336,23 @@ mod tests {
             "the window rect round-trips"
         );
 
-        let legacy: UiPrefs = serde_json::from_str("{\"list_width\": 400}").unwrap();
-        assert_eq!(legacy.list_width, 400.);
-        assert!(legacy.list_visible, "missing keys take the defaults");
-        assert_eq!(legacy.section, "notes");
-        assert_eq!(legacy.sort, "name", "a file without the key is name order");
-        assert_eq!(legacy.open_note, None);
+        let sparse: UiPrefs =
+            serde_json::from_str("{\"schema_version\": 1, \"list_width\": 400}").unwrap();
+        assert_eq!(sparse.list_width, 400.);
+        assert!(sparse.list_visible, "missing keys take the defaults");
+        assert_eq!(sparse.section, "notes");
+        assert_eq!(sparse.sort, "name", "a file without the key is name order");
+        assert_eq!(sparse.open_note, None);
         assert!(
-            legacy.desktop_notices,
+            sparse.desktop_notices,
             "a file written before the switch mirrors errors"
         );
-        assert_eq!(legacy.expanded, Vec::<String>::new());
-        assert!(legacy.recent.is_empty());
-        assert!(legacy.pinned.is_empty());
-        assert_eq!(legacy.store_path, None);
+        assert_eq!(sparse.expanded, Vec::<String>::new());
+        assert!(sparse.recent.is_empty());
+        assert!(sparse.pinned.is_empty());
+        assert_eq!(sparse.store_path, None);
         assert_eq!(
-            legacy.window_box, None,
+            sparse.window_box, None,
             "a file written before the window rect loads as \"never moved\""
         );
     }
@@ -442,10 +439,11 @@ mod tests {
         );
 
         // the JSON path goes through the same pass
-        let legacy: UiPrefs =
-            serde_json::from_str("{\"window_box\": {\"x\": 0, \"y\": 0, \"w\": 2, \"h\": 2}}")
-                .unwrap();
-        assert_eq!(legacy.normalized().window_box, None);
+        let from_json: UiPrefs = serde_json::from_str(
+            "{\"schema_version\": 1, \"window_box\": {\"x\": 0, \"y\": 0, \"w\": 2, \"h\": 2}}",
+        )
+        .unwrap();
+        assert_eq!(from_json.normalized().window_box, None);
     }
 
     #[test]
@@ -499,26 +497,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A pre-versioning file is read, rewritten with `schema_version`, and
-    /// keeps its values.
+    /// A document from before `schema_version` is not imported: it reads as
+    /// the defaults and is left exactly as it was on disk.
     #[test]
-    fn a_legacy_file_is_imported_once() {
+    fn a_pre_versioning_file_is_left_alone_and_reads_defaults() {
         let _turn = PREFS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("warp-notes-prefs-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        std::fs::write(&path, r#"{"list_width": 400, "section": "settings"}"#).unwrap();
         set_prefs_file_for_probe(Some(path.clone()));
 
-        let loaded = UiPrefs::load();
-        assert_eq!(loaded.list_width, 400.);
-        assert_eq!(loaded.section, "settings");
-
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["schema_version"], 1);
-        assert_eq!(saved["list_width"], 400.0);
+        for body in [r#"{"list_width": 400, "section": "settings"}"#, "[]"] {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(UiPrefs::load(), UiPrefs::default(), "defaults for: {body}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                body,
+                "the unsupported file is left as it was"
+            );
+        }
         set_prefs_file_for_probe(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

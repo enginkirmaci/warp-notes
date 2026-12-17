@@ -29,8 +29,8 @@ pub(super) enum ListScope {
     Pinned,
 }
 
-/// Tooltips always show in the standalone window (DevTools gates its own
-/// embedded surfaces by a setting; this app has none).
+/// Tooltips always show in the standalone window: there is no embedded-
+/// surface setting that gates them.
 /// One tree row: fixed, so `uniform_list` can size the whole list.
 pub const TREE_ROW_HEIGHT: f32 = 44.;
 
