@@ -1,6 +1,6 @@
 //! The binary's launch contract at the process boundary: `--version` answers
-//! before any window, migration or log opens, and an argument the platform
-//! cannot decode is an ignored argument rather than a panic.
+//! before any window or log opens, and an argument the platform cannot decode
+//! is an ignored argument rather than a panic.
 //!
 //! These run the real binary (`CARGO_BIN_EXE_warp-notes`), so they cover
 //! `main.rs` itself — a lib-level probe cannot reach argv.

@@ -6,7 +6,7 @@
 )]
 
 use warp_notes::ui::notes::{Launch, NotesPage};
-use warp_notes::{assets, logging, paths, theme};
+use warp_notes::{assets, logging, theme};
 
 use gpui::prelude::*;
 use gpui::{App, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -51,7 +51,7 @@ fn is_version_arg(arg: &std::ffi::OsStr) -> bool {
 }
 
 fn main() {
-    // The support contract, before migrations and logging: `--version` answers
+    // The support contract, before logging: `--version` answers
     // with the same line the About screen copies. args_os for the same reason
     // parse_launch uses it — `std::env::args()` panics on invalid UTF-8.
     if std::env::args_os().skip(1).any(|arg| is_version_arg(&arg)) {
@@ -64,9 +64,6 @@ fn main() {
         );
         return;
     }
-    // the data folder moved under ~/.warp and the store to ~/notes: absorb
-    // the legacy folders before logging picks its file
-    paths::migrate_legacy_layout();
     let _log_guard = logging::initialize();
     // crashes reach the rolling log (the warp-agent services::install_panic_hook pattern)
     let default_hook = std::panic::take_hook();

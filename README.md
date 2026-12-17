@@ -102,9 +102,6 @@ Multi-instance is free: every launch opens its own window.
 | `~/.warp/notes/settings.json` | the versioned settings |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 
-An older store kept in `~/.warp/notes` (or the even older `~/.devtools/notes`)
-moves to `~/notes` on first run.
-
 Both folders under `.warp-notes/` are hidden from the tree and from search:
 they are the app's own business, not notes.
 
