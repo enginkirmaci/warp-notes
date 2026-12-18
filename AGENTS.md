@@ -276,4 +276,5 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - Add a second editor or markdown renderer; the live editor is
   `warpui-kit-markdown`.
 - Add a permanent delete path outside the Trash dialog.
-- Add a per-app build script or installer; the suite's `scripts/` owns those.
+- Add a per-app build script or installer; the warp-installer engine and its shared
+  installer template own those.

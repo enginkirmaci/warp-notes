@@ -1,8 +1,10 @@
 # Build and packaging facts read by the app's own build and release tooling.
 [app]
 package = "warp-notes"
+display_name = "Warp Notes"
 icon_prefix = "warpnotes"
 scalable_svg = "packaging/linux/icons/warpnotes.svg"
+windows_app_id = "7C41E3D8-52A6-4B19-9F0E-2D8B6A5C4E11"
 notes = """
 Per-repo markdown notes with a live editor. Warp Station launches it with
 --store, --repo/--root and an optional --note; a standalone launch roots at the
