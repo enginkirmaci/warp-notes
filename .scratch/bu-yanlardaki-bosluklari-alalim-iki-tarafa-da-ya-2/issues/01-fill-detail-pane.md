@@ -1,6 +1,6 @@
 # 01: Fill the detail pane with the note body and text column
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Branch:** agent/01-fill-the-detail-pane-with-the-note-body-and-t
