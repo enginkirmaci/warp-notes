@@ -12712,3 +12712,87 @@ fn slash_menu_does_not_open_mid_line(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(&probe.home);
 }
+
+/// A wide window: the note body fills the editor column, the live text column
+/// starts at the head's left inset and the first visual row of a long
+/// paragraph spreads across the pane instead of stopping at the kit's 700 px
+/// readable measure.
+#[gpui::test]
+fn the_note_body_and_text_spread_across_the_detail_pane(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-detail-width");
+    let notes = home.join("notes/projects/alpha");
+    // short words keep the last wrap notch narrow, so the row ends close to
+    // the mirrored right inset whatever the test font's advance widths are
+    let paragraph = "a b ".repeat(400);
+    std::fs::write(notes.join("wide.md"), &paragraph).unwrap();
+    let (handle, page) = open_page_sized(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(PathBuf::from("projects/alpha/wide.md")),
+            whole_store: false,
+        },
+        size(px(1700.), px(1000.)),
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    let body = bounds(cx, "notes-editor-body").expect("the note body renders");
+    let column = bounds(cx, "notes-editor-column").expect("the editor column renders");
+    assert!(
+        (body.origin.x - column.origin.x).abs() <= px(0.5),
+        "the body starts at the editor column, not a centred box: body {body:?}, column {column:?}"
+    );
+    assert!(
+        (body.size.width - column.size.width).abs() <= px(0.5),
+        "the body fills the editor column's width: body {body:?}, column {column:?}"
+    );
+
+    let pin = bounds(cx, "note-pin-toggle").expect("the note head's pin renders");
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    let caret_at = |cx: &mut VisualTestContext, offset: usize| {
+        cx.update(|_, cx| {
+            editor
+                .read(cx)
+                .range_to_bounds(&(offset..offset))
+                .unwrap_or_else(|| panic!("the caret at byte {offset} has bounds"))
+        })
+    };
+    let first = caret_at(cx, 0);
+    assert!(
+        (first.origin.x - pin.origin.x).abs() <= px(1.),
+        "the text starts at the head's DETAIL_PADDING inset: caret {first:?}, pin {pin:?}"
+    );
+
+    // the first visual row is every caret sharing byte 0's y
+    let mut row_last = first;
+    let mut row_span = px(0.);
+    for offset in 1..=paragraph.len() {
+        let caret = caret_at(cx, offset);
+        if (caret.origin.y - first.origin.y).abs() > px(0.5) {
+            continue;
+        }
+        let span = caret.origin.x - first.origin.x;
+        if span > row_span {
+            row_span = span;
+            row_last = caret;
+        }
+    }
+    let body_right = body.origin.x + body.size.width;
+    assert!(
+        body_right - row_last.origin.x <= px(3. * theme::font_note()),
+        "the first visual row reaches within 3 em of the body's right edge: \
+         last caret {row_last:?}, body {body:?}"
+    );
+    assert!(
+        row_span.as_f32() > body.size.width.as_f32() * 0.75,
+        "the first visual row spans more than 75% of the body: \
+         span {row_span:?}, body {body:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

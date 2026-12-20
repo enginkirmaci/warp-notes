@@ -26,7 +26,8 @@ impl NotesPage {
                         .child(self.render_tree(window, cx))
                         .child(self.render_splitter(cx));
                 }
-                // the head spans the pane; the text keeps its reading measure
+                // the head and body span the pane; the live editor keeps its
+                // own text inset inside the body
                 let head = self
                     .open_note
                     .is_some()
@@ -37,8 +38,6 @@ impl NotesPage {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .max_w(px(theme::scaled(shell::READING_WIDTH)))
-                    .mx_auto()
                     .flex()
                     .flex_col()
                     .when(self.open_note.is_some() && self.conflict, |column| {

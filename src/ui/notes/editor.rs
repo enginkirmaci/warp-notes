@@ -956,6 +956,7 @@ impl NotesPage {
             .flex_row()
             .items_center()
             .gap_3()
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
             .py_1p5()
             .border_t_1()
             .border_color(theme::border_light())
@@ -1236,6 +1237,8 @@ impl NotesPage {
         LiveEditor::new(&self.editor)
             .aria_label("Note body")
             .text_size(px(theme::font_note()))
+            .unbounded_column()
+            .margin_x_em(1.5)
             .surface(theme::panel())
             .on_paste(move |item, window, cx| Self::paste_from_clipboard(&page, item, window, cx))
     }
