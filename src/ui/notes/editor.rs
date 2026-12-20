@@ -6,12 +6,16 @@ use crate::theme;
 use crate::ui::A11y;
 use crate::ui::icon;
 use gpui::prelude::*;
-use gpui::{App, Context, FontWeight, SharedString, WeakEntity, Window, div, px};
+use gpui::{
+    App, Context, FontWeight, MouseButton, SharedString, WeakEntity, Window, anchored, div, point,
+    px,
+};
 use std::path::{Path, PathBuf};
 use warpui_kit_core::{motion, shell};
 use warpui_kit_markdown::live::LiveLineKind;
-use warpui_kit_markdown::{LiveEditor, apply, note_key, parse_document};
+use warpui_kit_markdown::{Format, FormatState, LiveEditor, note_key, parse_document};
 
+use super::titlebar::SHOW_TOOLTIPS;
 use super::util::{backlinks_for, edited_age};
 use super::{NotesPage, NoticeKind};
 
@@ -48,15 +52,26 @@ pub(super) struct Backlink {
 /// not a page a list can show; the panel says so rather than clipping silently.
 pub(super) const BACKLINK_CAP: usize = 200;
 
-pub(super) fn byte_to_char(text: &str, byte: usize) -> usize {
-    text[..byte.min(text.len())].chars().count()
-}
-
-pub(super) fn char_to_byte(text: &str, char_ix: usize) -> usize {
-    text.char_indices()
-        .nth(char_ix)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len())
+/// The toolbar spec's key as the kit's formatting command. `None` for a key
+/// that is not a format.
+pub(super) fn format_for(key: &str) -> Option<Format> {
+    Some(match key {
+        "bold" => Format::Bold,
+        "italic" => Format::Italic,
+        "strike" => Format::Strike,
+        "code" => Format::Code,
+        "link" => Format::Link,
+        "h1" => Format::H1,
+        "h2" => Format::H2,
+        "h3" => Format::H3,
+        "bullet" => Format::Bullet,
+        "numbered" => Format::Numbered,
+        "task" => Format::Task,
+        "quote" => Format::Quote,
+        "codeblock" => Format::CodeBlock,
+        "hr" => Format::Hr,
+        _ => return None,
+    })
 }
 
 /// The toolbar glyph buttons' spoken names — the visible labels ("B", "H1")
@@ -79,6 +94,54 @@ pub(super) fn format_label(format: &str) -> &'static str {
         "hr" => "Horizontal rule",
         _ => "Format",
     }
+}
+
+/// The hover hint: the spoken name and, where the editor already binds one,
+/// the chord. The design adds no shortcuts of its own, so only the four
+/// existing bindings name one.
+pub(super) fn format_hint(format: &str) -> &'static str {
+    match format {
+        "bold" => "Bold (Ctrl+B)",
+        "italic" => "Italic (Ctrl+I)",
+        "link" => "Insert link (Ctrl+K)",
+        "task" => "Task list (Ctrl+L)",
+        _ => format_label(format),
+    }
+}
+
+/// The Ekle menu's anchor on screen and the note it was opened on: the menu
+/// closes when that note changes or closes, and when the editor state it was
+/// opened over moves underneath it.
+#[derive(Clone)]
+pub(super) struct InsertMenu {
+    pub(super) path: PathBuf,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    /// The editor revision and selection at the open. A typing edit bumps the
+    /// revision; a caret move or the editor's own Escape action (which
+    /// collapses a selection without propagating to the page root) changes the
+    /// selection. Either way the door's menu dismisses on the next frame.
+    pub(super) revision: u64,
+    pub(super) range: std::ops::Range<usize>,
+}
+
+/// Which block the Ekle menu inserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InsertKind {
+    Table,
+    Callout,
+}
+
+/// The toolbar's block state, keyed by the open note, the editor revision and
+/// the selected range. A caret move changes the line the state is read from
+/// without bumping the revision, and switching notes changes the path without
+/// moving the revision, so all three belong in the key.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FormatStateCache {
+    note: Option<PathBuf>,
+    revision: u64,
+    range: std::ops::Range<usize>,
+    state: FormatState,
 }
 
 /// The note's folder, compacted to `~/…` when it lives in the home folder.
@@ -200,21 +263,180 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // the kit editor owns the selection: read it, apply over the exact
-        // range, and restore the op's returned selection
-        let text = self.editor.read(cx).value().to_string();
-        let range = self.editor.read(cx).selected_range();
-        let start_ch = byte_to_char(&text, range.start);
-        let end_ch = byte_to_char(&text, range.end);
-        let result = apply::markdown_apply(format, &text, start_ch, end_ch - start_ch);
+        let Some(format) = format_for(format) else {
+            return;
+        };
+        // one engine: the exact op the editor's keys call, recorded as the
+        // same undoable edit with the same selection, then the keyboard back
+        // in the note so typing continues from the op's caret
         self.editor.update(cx, |state, cx| {
-            // replace_all keeps the undo stack, unlike set_value
-            state.replace_all(result.text.as_str(), window, cx);
-            let start_b = char_to_byte(&result.text, result.start);
-            let end_b = char_to_byte(&result.text, result.start + result.length);
-            state.set_selected_range(start_b..end_b, cx);
+            state.apply_format(format, cx);
+            state.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// The caret line's block state through the cache: the toolbar calls this
+    /// on every frame and must not re-read the parsed document per frame.
+    pub(super) fn toolbar_format_state(&mut self, cx: &mut Context<Self>) -> FormatState {
+        let note = self.open_note.clone();
+        let (revision, range) = {
+            let editor = self.editor.read(cx);
+            (editor.revision(), editor.selected_range())
+        };
+        let cache = &self.format_state_cache;
+        if cache.note == note && cache.revision == revision && cache.range == range {
+            return cache.state;
+        }
+        let state = self.editor.read(cx).format_state();
+        self.format_state_cache = FormatStateCache {
+            note,
+            revision,
+            range,
+            state,
+        };
+        state
+    }
+
+    /// Opens the Ekle menu where the insert door was pressed. Nothing here
+    /// takes focus: the menu is a popover, not a card, so the editor keeps
+    /// the keyboard and Escape closes the menu through the page root.
+    pub(super) fn open_insert_menu(
+        &mut self,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.open_note.clone() else {
+            return;
+        };
+        // the door is a toolbar action like every format button: the editor
+        // keeps the keyboard while the popover is up, so Escape reaches the
+        // editor's own action (or the page root for a caret) and typing still
+        // lands in the note
+        self.editor.update(cx, |state, cx| state.focus(window, cx));
+        let (revision, range) = {
+            let editor = self.editor.read(cx);
+            (editor.revision(), editor.selected_range())
+        };
+        self.insert_menu = Some(InsertMenu {
+            path,
+            x: at.x.as_f32(),
+            y: at.y.as_f32(),
+            revision,
+            range,
+        });
+        // one popover at a time
+        self.row_menu = None;
+        self.template_menu = None;
+        self.create_menu = None;
+        self.tab_menu = None;
+        cx.notify();
+    }
+
+    /// Whether the Ekle menu still belongs to the editor state it opened on:
+    /// the same note, revision and selection. Dismissing on a mismatch is
+    /// what lets the editor's own Escape (which collapses a selection without
+    /// propagating) close the menu on the first press.
+    pub(super) fn insert_menu_current(&self, menu: &InsertMenu, cx: &Context<Self>) -> bool {
+        if self.open_note.as_ref() != Some(&menu.path) {
+            return false;
+        }
+        let editor = self.editor.read(cx);
+        editor.revision() == menu.revision && editor.selected_range() == menu.range
+    }
+
+    /// Closes the Ekle menu and hands the keyboard back to the editor (or the
+    /// list root when no note is open).
+    pub(super) fn close_insert_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.insert_menu.take().is_none() {
+            return;
+        }
+        self.focus_after_editor_menu(window, cx);
+        cx.notify();
+    }
+
+    fn focus_after_editor_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_note.is_some() {
+            self.editor.update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.restore_focus(window, cx);
+        }
+    }
+
+    /// A row of the Ekle menu: insert the block through the kit's own op,
+    /// close the menu and put the keyboard back in the note.
+    pub(super) fn insert_block(
+        &mut self,
+        kind: InsertKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_menu = None;
+        self.editor.update(cx, |state, cx| {
+            match kind {
+                InsertKind::Table => state.insert_table(cx),
+                InsertKind::Callout => state.insert_callout(cx),
+            }
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The Ekle door's popover: a card anchored where the button was pressed,
+    /// over a full-window scrim that closes it on an outside press. The card
+    /// takes no focus, so the editor keeps the keys while it is up.
+    pub(super) fn render_insert_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+        menu: InsertMenu,
+    ) -> gpui::AnyElement {
+        let at = point(px(menu.x), px(menu.y));
+        let card = warpui_kit_core::controls::popover_card()
+            .id("insert-menu")
+            .debug_selector(|| "insert-menu".into())
+            .w(px(theme::MENU_WIDTH))
+            .occlude()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(super::dialogs::menu_item(
+                "insert-menu-table",
+                "Table",
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.insert_block(InsertKind::Table, window, cx);
+                }),
+            ))
+            .child(super::dialogs::menu_item(
+                "insert-menu-callout",
+                "Callout",
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.insert_block(InsertKind::Callout, window, cx);
+                }),
+            ));
+        div()
+            .id("insert-menu-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_insert_menu(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| this.close_insert_menu(window, cx)),
+            )
+            .child(
+                anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(at)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .into_any_element()
     }
 
     /// The paste hook on the live editor: a clipboard IMAGE becomes a file
@@ -743,9 +965,12 @@ impl NotesPage {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         // formatting row: fourteen buttons in four groups — text styles and
-        // links; headings; lists and quote; block inserts. Icon buttons where
-        // the asset set has a glyph and short text labels for the rest.
+        // links; headings; lists and quote; block inserts — then the Ekle door
+        // with its own group. Icon buttons where the asset set has a glyph and
+        // short text labels for the rest. Each button is the editor's own
+        // command, read back onto the button as the caret's block state.
         let mut formats = div().flex().flex_row().items_center().gap_0p5();
+        let block_state = self.toolbar_format_state(cx);
         let spec: [(&str, &str, Option<&str>, bool); 14] = [
             ("bold", "B", None, false),
             ("italic", "I", None, false),
@@ -772,9 +997,49 @@ impl NotesPage {
                         .bg(theme::line_strong()),
                 );
             }
+            let active = format_for(format).is_some_and(|command| block_state.is_active(command));
+            let ink = if active {
+                theme::accent_ink()
+            } else {
+                theme::text_muted()
+            };
             let mut button = div()
                 .id(SharedString::from(format!("fmt-{format}")))
-                .a11y_button(format_label(format))
+                .debug_selector(move || format!("fmt-{format}"))
+                .a11y_toggle(format_label(format), active)
+                .cursor_pointer()
+                .rounded(px(6.))
+                .size(px(theme::scaled(26.)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .when(active, |button| {
+                    button
+                        .bg(theme::accent_soft())
+                        .text_color(theme::accent_ink())
+                })
+                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_format(format, window, cx)),
+                );
+            if let Some(path) = icon_path {
+                button = button.child(icon(path, px(theme::icon_tiny()), ink));
+            } else {
+                button = button.child(label);
+            }
+            formats = formats.child(warpui_kit_core::tooltip::with_tooltip(
+                button,
+                SHOW_TOOLTIPS,
+                format_hint(format),
+            ));
+        }
+        let insert_button = warpui_kit_core::tooltip::with_tooltip(
+            div()
+                .id("fmt-insert")
+                .debug_selector(|| "fmt-insert".into())
+                .a11y_button("Insert")
                 .cursor_pointer()
                 .rounded(px(6.))
                 .size(px(theme::scaled(26.)))
@@ -784,16 +1049,27 @@ impl NotesPage {
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
                 .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.apply_format(format, window, cx)),
-                );
-            if let Some(path) = icon_path {
-                button = button.child(icon(path, px(theme::icon_tiny()), theme::text_muted()));
-            } else {
-                button = button.child(label);
-            }
-            formats = formats.child(button);
-        }
+                .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                    this.open_insert_menu(event.position(), window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(icon(
+                    "icons/icon-plus.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                )),
+            SHOW_TOOLTIPS,
+            "Insert",
+        );
+        formats = formats
+            .child(
+                div()
+                    .mx_1()
+                    .h(px(theme::scaled(14.)))
+                    .w(px(1.))
+                    .bg(theme::line_strong()),
+            )
+            .child(insert_button);
 
         let title = self
             .open_note

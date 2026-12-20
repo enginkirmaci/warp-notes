@@ -42,7 +42,7 @@ mod util;
 
 use commands::CommandPaletteMode;
 use dialogs::{EDITOR_SHORTCUTS, PromptState, RowMenu, TREE_SHORTCUTS, TabMenu, WRITING_SHORTCUTS};
-use editor::{Backlink, ContextTab, Heading, TextStats};
+use editor::{Backlink, ContextTab, FormatStateCache, Heading, InsertMenu, TextStats};
 use link_completion::{
     LinkCompletionAccept, LinkCompletionDismiss, LinkCompletionDown, LinkCompletionUp,
 };
@@ -345,6 +345,9 @@ pub struct NotesPage {
     /// re-renders on every caret move.
     text_stats: TextStats,
     stats_revision: Option<u64>,
+    /// The toolbar's block state, keyed by the open note, the editor revision
+    /// and the selected range — see `FormatStateCache`.
+    format_state_cache: FormatStateCache,
     /// The head's "Edited 5m" label and when it was read: a `stat` syscall
     /// per frame is not worth a string that changes once a minute.
     age_cache: Option<(PathBuf, String, std::time::Instant)>,
@@ -441,6 +444,9 @@ pub struct NotesPage {
     /// The tab strip's right-click menu, anchored where the pointer opened it
     /// on one tab.
     tab_menu: Option<TabMenu>,
+    /// The toolbar's Ekle menu: where the insert door was pressed, and the
+    /// note it was opened on. A popover, not a card: it takes no focus.
+    insert_menu: Option<InsertMenu>,
     /// The Trash dialog: list, restore, empty.
     trash_open: bool,
     /// The Trash card's own focus, so Escape reaches its handler: a card with
@@ -835,6 +841,7 @@ impl NotesPage {
             conflicts: HashSet::new(),
             text_stats: TextStats::default(),
             stats_revision: None,
+            format_state_cache: FormatStateCache::default(),
             age_cache: None,
             search_field_box: Rc::new(Cell::new(None)),
             search,
@@ -881,6 +888,7 @@ impl NotesPage {
             template_menu: None,
             create_menu: None,
             tab_menu: None,
+            insert_menu: None,
             trash_open: false,
             trash_focus: cx.focus_handle(),
             recovery_open: false,
@@ -1302,6 +1310,11 @@ impl Render for NotesPage {
                     this.restore_focus(window, cx);
                     cx.notify();
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.insert_menu.is_some() {
+                    // a popover, not a card: close it and put the keyboard back
+                    // in the note the insert door belongs to
+                    this.close_insert_menu(window, cx);
+                    cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.running_open {
                     this.running_open = false;
                     cx.notify();
@@ -1401,6 +1414,22 @@ impl Render for NotesPage {
             && menu.index < self.open_tabs.len()
         {
             root = root.child(self.render_tab_menu(cx, menu));
+        }
+        // The Ekle menu hangs off the toolbar. It closes with the note it was
+        // opened on, with an editor state that moved underneath it (typing,
+        // a caret move, or the editor's own Escape collapsing a selection),
+        // and when a modal card above the page dismisses it (the card owns the
+        // keyboard, so the door must not wait behind the card). A state-change
+        // close leaves focus alone: the editor already has the keyboard.
+        if let Some(menu) = self.insert_menu.clone() {
+            if self.section == Section::Notes
+                && self.insert_menu_current(&menu, cx)
+                && !self.overlay_owns_screen()
+            {
+                root = root.child(self.render_insert_menu(cx, menu));
+            } else {
+                self.insert_menu = None;
+            }
         }
         if let Some(prompt) = self.prompt.clone() {
             root = root.child(self.render_prompt(window, cx, prompt));

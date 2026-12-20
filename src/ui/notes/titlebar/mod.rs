@@ -19,6 +19,7 @@ mod util;
 // are declared `pub(in crate::ui::notes)` and these re-exports, one level
 // down, are the page's. Only what a sibling surface or the page names is
 // re-exported here: an unused re-export is a warning.
+pub(super) use self::bar::SHOW_TOOLTIPS;
 pub(super) use self::search::{CAPPED_TAGS_LINE, SEARCH_POPUP_ROWS, SEARCH_RESULTS_ROWS, SEARCH_W};
 // Nothing but the page's tests names `match_ranges` from outside the search
 // surface, so its re-export cannot stand in a plain build.

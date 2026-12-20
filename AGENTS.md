@@ -203,6 +203,16 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a
   popover menu.
+- **The format bar is a shell over the editor's own commands.** Every `fmt-*`
+  button maps to `warpui_kit_markdown::Format` and calls
+  `LiveEditorState::apply_format`; do not reintroduce the old
+  `apply::markdown_apply` path, which disagrees on empty lines. Each button and
+  each Ekle menu row puts the keyboard back in the editor so typing continues.
+  Active block state (`format_state()`) is cached on the open note, the editor
+  revision and the selected range — a caret move does not bump the revision.
+  The `fmt-insert` Ekle menu is a non-focus popover over a scrim: the editor
+  keeps the keyboard, and the menu closes on Escape, an outside click, a note
+  switch, or a change to the editor revision/selection.
 - **No new external crate for UI shapes.** Reuse the kit's field/menu/
   text-menu controls and the app's own overlay shell; the quick-open card, the
   command palette, the folder picker and the search results all share it.

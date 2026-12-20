@@ -11703,3 +11703,614 @@ fn link_suggestions_stay_out_of_code_blocks(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A window with one note open in the live editor, the toolbar drawn, and the
+/// scenario lock held. Each toolbar probe passes its own temp-dir prefix.
+struct ToolbarProbe {
+    cx: &'static mut VisualTestContext,
+    page: gpui::Entity<NotesPage>,
+    home: PathBuf,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn toolbar_probe(tcx: &mut TestAppContext, prefix: &str, body: &str) -> ToolbarProbe {
+    let guard = hold_home();
+    tcx.update(gpui_kit::init);
+    tcx.update(theme::apply_kit_theme);
+    let home = temp_home(prefix);
+    let note = home.join("notes/projects/alpha/note.md");
+    std::fs::write(&note, body).unwrap();
+    let (handle, page) = open_page(
+        tcx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), tcx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    draw_twice(cx);
+    ToolbarProbe {
+        cx,
+        page,
+        home,
+        _guard: guard,
+    }
+}
+
+impl ToolbarProbe {
+    /// Parks the caret at `byte` and gives the editor the keyboard, the way a
+    /// reader leaves it before reaching for the toolbar.
+    fn caret(&mut self, byte: usize) {
+        set_editor_caret(self.cx, &self.page, byte);
+        draw_twice(self.cx);
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        click(self.cx, selector);
+        draw_twice(self.cx);
+    }
+
+    fn value(&mut self) -> String {
+        self.page
+            .read_with(self.cx, |page, cx| page.editor_value(cx))
+    }
+
+    fn selection(&mut self) -> std::ops::Range<usize> {
+        self.page
+            .read_with(self.cx, |page, cx| page.editor_selected_range(cx))
+    }
+
+    fn has(&mut self, selector: &'static str) -> bool {
+        bounds(self.cx, selector).is_some()
+    }
+
+    fn format_state(&mut self) -> warpui_kit_markdown::FormatState {
+        self.page.read_with(self.cx, |page, cx| {
+            page.editor_handle().read(cx).format_state()
+        })
+    }
+
+    fn editor_focused(&mut self) -> bool {
+        let focus = self.page.read_with(self.cx, |page, cx| {
+            page.editor_handle().read(cx).focus_handle().clone()
+        });
+        self.cx.update(|window, _| focus.is_focused(window))
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.cx.run_until_parked();
+        draw_twice(self.cx);
+    }
+
+    /// Puts `body` back in the editor (and the caret at `byte`), so a probe
+    /// can drive the same text through the keyboard after the toolbar did.
+    fn reset_to(&mut self, body: &str, byte: usize) {
+        let editor = self
+            .page
+            .read_with(self.cx, |page, _| page.editor_handle().clone());
+        self.cx.update(|window, cx| {
+            editor.update(cx, |state, cx| state.replace_all(body, window, cx));
+        });
+        self.cx.run_until_parked();
+        self.caret(byte);
+    }
+
+    /// Gives the editor a non-collapsed selection and the keyboard.
+    fn select(&mut self, range: std::ops::Range<usize>) {
+        let editor = self
+            .page
+            .read_with(self.cx, |page, _| page.editor_handle().clone());
+        self.cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.focus(window, cx);
+            });
+        });
+        self.cx.run_until_parked();
+        draw_twice(self.cx);
+    }
+
+    /// Sends a chord through the real key path and settles the frame.
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.cx.run_until_parked();
+        draw_twice(self.cx);
+    }
+}
+
+/// An empty line is a starting point, not a no-op: clicking H1 writes the
+/// marker there, leaves the caret immediately after it with nothing selected,
+/// keeps the editor's keyboard, and typing continues the heading.
+#[gpui::test]
+fn toolbar_heading_starts_on_an_empty_line_and_typing_continues(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-toolbar-h1", "alpha\n");
+    probe.caret(6);
+    probe.click("fmt-h1");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "H1 on an empty line writes the marker at that line"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret rests right after the marker with no selection"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the toolbar click hands the keyboard back to the editor"
+    );
+    probe.type_text("Heading");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# Heading",
+        "typing after the toolbar click continues inside the heading"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The list button starts a marker on an empty line the same way.
+#[gpui::test]
+fn toolbar_bullet_starts_on_an_empty_line_and_typing_continues(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-toolbar-bullet", "alpha\n");
+    probe.caret(6);
+    probe.click("fmt-bullet");
+    assert_eq!(
+        probe.value(),
+        "alpha\n- ",
+        "bullet on an empty line writes its marker at that line"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret rests right after the bullet marker with no selection"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the toolbar click hands the keyboard back to the editor"
+    );
+    probe.type_text("item");
+    assert_eq!(
+        probe.value(),
+        "alpha\n- item",
+        "typing after the toolbar click continues inside the list item"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The station's "Task" button starts a task line on an empty line, and the
+/// caret lands after the whole marker so the first character is the task text.
+#[gpui::test]
+fn toolbar_task_starts_on_an_empty_line_and_typing_continues(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-toolbar-task", "alpha\n");
+    probe.caret(6);
+    probe.click("fmt-task");
+    assert_eq!(
+        probe.value(),
+        "alpha\n- [ ] ",
+        "Task on an empty line writes the checkbox marker at that line"
+    );
+    assert_eq!(
+        probe.selection(),
+        12..12,
+        "the caret rests right after the task marker with no selection"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the toolbar click hands the keyboard back to the editor"
+    );
+    probe.type_text("do it");
+    assert_eq!(
+        probe.value(),
+        "alpha\n- [ ] do it",
+        "typing after the toolbar click continues inside the task"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Focus retention after a toolbar click: the editor's own focus handle is
+/// still the focused one and `simulate_input` lands in the note.
+#[gpui::test]
+fn toolbar_click_keeps_editor_focus_so_typing_lands_in_the_note(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-toolbar-focus", "alpha\n");
+    probe.caret(5);
+    probe.click("fmt-h2");
+    let after_click = probe.value();
+    assert!(
+        after_click.starts_with("## alpha"),
+        "the H2 click converted the line: {after_click:?}"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor's focus handle is focused after a toolbar click"
+    );
+    probe.type_text("!");
+    let after_typing = probe.value();
+    assert_ne!(
+        after_typing, after_click,
+        "typing after the toolbar click must change the note"
+    );
+    assert!(
+        after_typing.contains('!'),
+        "typing after the toolbar click lands in the note: {after_typing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Toolbar and keyboard are one engine: converting a heading line to a task
+/// from the toolbar drops the `# ` marker, and Ctrl+L produces the same text.
+#[gpui::test]
+fn toolbar_task_converts_a_heading_line_like_ctrl_l(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-toolbar-parity", "# Title\n");
+    probe.caret(3);
+    probe.click("fmt-task");
+    let toolbar_value = probe.value();
+    assert_eq!(
+        toolbar_value, "- [ ] Title\n",
+        "the toolbar Task button converts the heading line and drops the heading marker"
+    );
+    assert!(
+        !toolbar_value.contains('#'),
+        "a heading turned into a task keeps no heading marker: {toolbar_value:?}"
+    );
+
+    // The keyboard path must land on the same text from the same starting
+    // line — the toolbar is not a second formatter.
+    probe.reset_to("# Title\n", 3);
+    probe.cx.simulate_keystrokes("ctrl-l");
+    probe.cx.run_until_parked();
+    draw_twice(probe.cx);
+    let keyboard_value = probe.value();
+    assert_eq!(
+        keyboard_value, toolbar_value,
+        "Ctrl+L and the toolbar Task button produce the same text"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The Ekle door's Table row: clicking `fmt-insert` opens the `insert-menu`
+/// card, Table inserts a header, a delimiter and two body rows of two cells
+/// each with the caret in the first header cell, and the menu closes with the
+/// editor focused again.
+#[gpui::test]
+fn insert_menu_table_inserts_a_two_by_two_table_and_returns_focus(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-table", "");
+    probe.caret(0);
+    probe.click("fmt-insert");
+    assert!(
+        probe.has("insert-menu"),
+        "the insert door opens the insert-menu card"
+    );
+    probe.click("insert-menu-table");
+    assert!(
+        !probe.has("insert-menu"),
+        "picking a row closes the insert menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after inserting a table"
+    );
+
+    let value = probe.value();
+    let lines: Vec<&str> = value.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "the table is a header, delimiter and two body rows: {value:?}"
+    );
+    let cells = |line: &str| -> usize {
+        let trimmed = line.trim();
+        assert!(
+            trimmed.starts_with('|') && trimmed.ends_with('|'),
+            "a table row is pipe-delimited: {line:?}"
+        );
+        trimmed[1..trimmed.len() - 1].split('|').count()
+    };
+    for line in &lines {
+        assert_eq!(cells(line), 2, "the table has two columns: {value:?}");
+    }
+    assert!(
+        lines[1].contains("---"),
+        "the second line is the delimiter row: {value:?}"
+    );
+
+    let selection = probe.selection();
+    assert_eq!(
+        selection.start, selection.end,
+        "inserting a table leaves no selection behind"
+    );
+    let pipes: Vec<usize> = value.match_indices('|').map(|(ix, _)| ix).take(3).collect();
+    assert_eq!(pipes.len(), 3, "the header row has three pipes: {value:?}");
+    assert!(
+        pipes[0] < selection.start && selection.start < pipes[1],
+        "the caret sits in the first header cell (pipes at {:?}, caret {:?}): {value:?}",
+        pipes,
+        selection.start
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The Ekle door's Callout row: clicking `fmt-insert` opens the `insert-menu`
+/// card, Callout inserts a `> [!note]` block with the caret on the content
+/// line right after `> `, and the menu closes with the editor focused again.
+#[gpui::test]
+fn insert_menu_callout_inserts_a_note_callout_and_returns_focus(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-callout", "");
+    probe.caret(0);
+    probe.click("fmt-insert");
+    assert!(
+        probe.has("insert-menu"),
+        "the insert door opens the insert-menu card"
+    );
+    probe.click("insert-menu-callout");
+    assert!(
+        !probe.has("insert-menu"),
+        "picking a row closes the insert menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after inserting a callout"
+    );
+
+    let value = probe.value();
+    assert!(
+        value.starts_with("> [!note]"),
+        "the callout opens with the note marker: {value:?}"
+    );
+    let content_start = value
+        .find('\n')
+        .map(|ix| ix + 1)
+        .expect("the callout has a content line after its header");
+    assert!(
+        value[content_start..].starts_with("> "),
+        "the content line carries the quote marker: {value:?}"
+    );
+    assert_eq!(
+        probe.selection(),
+        content_start + 2..content_start + 2,
+        "the caret sits on the content line right after `> `"
+    );
+    probe.type_text("note body");
+    assert_eq!(
+        probe.value().lines().nth(1),
+        Some("> note body"),
+        "typing after the callout insert continues on the content line"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Active format: the toolbar reads the block state of the line the caret is
+/// on. An H2, a bullet, an open task, a checked task and a quote each report
+/// their own `is_active` state and do not claim the others.
+#[gpui::test]
+fn toolbar_format_state_reports_the_caret_lines_block(cx: &mut TestAppContext) {
+    use warpui_kit_markdown::{Format, ListKind};
+
+    let body = "## Heading two\n- bullet item\n- [ ] open task\n- [x] done task\n> quoted line\n";
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-format-state", body);
+
+    probe.caret(body.find("Heading two").unwrap());
+    let h2 = probe.format_state();
+    assert_eq!(h2.heading, Some(2), "the caret is on an H2 line");
+    assert!(h2.is_active(Format::H2), "H2 is active on an H2 line");
+    assert!(!h2.is_active(Format::H1), "an H2 line is not H1");
+    assert!(!h2.is_active(Format::H3), "an H2 line is not H3");
+    assert_eq!(h2.list, None, "an H2 line is not a list");
+    assert!(!h2.quote, "an H2 line is not a quote");
+    assert!(!h2.code_block, "an H2 line is not a code block");
+
+    probe.caret(body.find("bullet item").unwrap());
+    let bullet = probe.format_state();
+    assert_eq!(
+        bullet.list,
+        Some(ListKind::Bullet),
+        "the caret is on a bullet line"
+    );
+    assert!(
+        bullet.is_active(Format::Bullet),
+        "Bullet is active on a bullet line"
+    );
+    assert!(
+        !bullet.is_active(Format::Numbered),
+        "a bullet is not a numbered item"
+    );
+    assert!(!bullet.is_active(Format::Task), "a bullet is not a task");
+    assert_eq!(bullet.heading, None, "a bullet line is not a heading");
+    assert!(!bullet.quote, "a bullet line is not a quote");
+
+    probe.caret(body.find("open task").unwrap());
+    let open = probe.format_state();
+    assert_eq!(
+        open.list,
+        Some(ListKind::Task),
+        "the caret is on an open task line"
+    );
+    assert!(
+        open.is_active(Format::Task),
+        "Task is active on an open task line"
+    );
+    assert!(
+        !open.is_active(Format::Bullet),
+        "a task line is not a plain bullet"
+    );
+    assert!(
+        !open.is_active(Format::Numbered),
+        "a task line is not a numbered item"
+    );
+    assert_eq!(open.heading, None, "a task line is not a heading");
+
+    probe.caret(body.find("done task").unwrap());
+    let done = probe.format_state();
+    assert_eq!(
+        done.list,
+        Some(ListKind::Task),
+        "a checked task is still a task line"
+    );
+    assert!(
+        done.is_active(Format::Task),
+        "Task stays active on a checked task line"
+    );
+
+    probe.caret(body.find("quoted line").unwrap());
+    let quote = probe.format_state();
+    assert!(quote.quote, "the caret is on a quote line");
+    assert!(
+        quote.is_active(Format::Quote),
+        "Quote is active on a quote line"
+    );
+    assert_eq!(quote.heading, None, "a quote line is not a heading");
+    assert_eq!(quote.list, None, "a quote line is not a list");
+    assert!(!quote.is_active(Format::Task), "a quote line is not a task");
+    assert!(
+        !quote.is_active(Format::Bold),
+        "inline formats are not line-wide state"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The first Escape closes the Ekle menu even while the editor has a
+/// non-collapsed selection: the kit's Escape action collapses the selection
+/// without propagating to the page root, so the menu must notice the editor
+/// state moved. Focus stays in the editor.
+#[gpui::test]
+fn insert_menu_first_escape_closes_it_with_an_editor_selection(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(
+        cx,
+        "warpnotes-probe-insert-escape-selection",
+        "alpha beta\n",
+    );
+    probe.select(0..5);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the insert menu opens");
+    assert_eq!(
+        probe.selection(),
+        0..5,
+        "the toolbar click keeps the editor selection"
+    );
+    assert!(
+        probe.editor_focused(),
+        "opening the insert menu keeps the keyboard in the editor"
+    );
+    probe.keys("escape");
+    assert_eq!(
+        probe.selection(),
+        5..5,
+        "the kit's Escape collapsed the selection without propagating"
+    );
+    assert!(
+        !probe.has("insert-menu"),
+        "the first Escape closes the insert menu with a non-collapsed selection"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Escape closes the menu"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// With a collapsed caret the kit's Escape propagates to the page root, which
+/// closes the menu; the editor keeps the keyboard.
+#[gpui::test]
+fn insert_menu_escape_with_a_caret_closes_it_and_keeps_focus(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-escape-caret", "alpha beta\n");
+    probe.caret(2);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the insert menu opens");
+    probe.keys("escape");
+    assert!(
+        !probe.has("insert-menu"),
+        "Escape closes the insert menu with a caret"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Escape closes the menu"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// A press outside the card closes the Ekle menu and hands the keyboard back
+/// to the editor.
+#[gpui::test]
+fn insert_menu_outside_click_closes_it(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-outside", "alpha beta\n");
+    probe.caret(2);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the insert menu opens");
+    let live = bounds(probe.cx, "notes-live").expect("the editor body is drawn");
+    let outside = Point::new(
+        live.origin.x + live.size.width / 2.,
+        live.origin.y + live.size.height / 2.,
+    );
+    probe.cx.simulate_click(outside, Modifiers::default());
+    probe.cx.run_until_parked();
+    draw_twice(probe.cx);
+    assert!(
+        !probe.has("insert-menu"),
+        "a click outside the card closes the insert menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after an outside click"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Switching to another note closes the Ekle menu, which belonged to the note
+/// it was opened on; the other note opens.
+#[gpui::test]
+fn insert_menu_closes_when_another_note_becomes_active(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-switch", "alpha beta\n");
+    let alpha = probe.home.join("notes/projects/alpha");
+    double_click(probe.cx, "note-item-task.md");
+    draw_twice(probe.cx);
+    assert_eq!(
+        probe
+            .page
+            .read_with(probe.cx, |page, _| page.open_note_path()),
+        Some(alpha.join("task.md")),
+        "the second note is open in its own tab"
+    );
+    probe.caret(2);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the insert menu opens");
+    probe.keys("ctrl-1");
+    assert!(
+        !probe.has("insert-menu"),
+        "switching notes closes the insert menu"
+    );
+    assert_eq!(
+        probe
+            .page
+            .read_with(probe.cx, |page, _| page.open_note_path()),
+        Some(alpha.join("note.md")),
+        "the other note is now open"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Closing the note closes the Ekle menu with it.
+#[gpui::test]
+fn insert_menu_closes_when_the_note_tab_closes(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-close", "alpha beta\n");
+    probe.caret(2);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the insert menu opens");
+    probe.keys("ctrl-w");
+    assert!(
+        !probe.has("insert-menu"),
+        "closing the note tab closes the insert menu"
+    );
+    assert_eq!(
+        probe
+            .page
+            .read_with(probe.cx, |page, _| page.open_note_path()),
+        None,
+        "the note tab is closed"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
