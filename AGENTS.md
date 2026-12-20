@@ -66,6 +66,11 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
 `cargo test -p warp-notes` runs the probes; the capture hooks are
 `WARP_NOTES_PAGE=settings|about` and `WARP_NOTES_SHORTCUTS=1`.
 
+`.flow/workflow.toml` is this repository's Warp Flow template; its gates are
+the CI checks and its `bump` gate runs `scripts/bump.py`. The writer's
+`manifests()` skips `.worktrees/` and `.scratch/` so a run's own task
+checkouts are never bumped as part of this checkout.
+
 - The tree's cursor belongs to `tree_focus`, and the Pinned scope keeps its own
   `pinned_focus` and handler; do not add a window-level tree key handler.
   `list_focus()` is the drawn scope's handle, so a hidden list never takes the

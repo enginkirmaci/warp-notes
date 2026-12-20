@@ -22,6 +22,15 @@ cargo test           # unit tests and headless UI probes
 The first build fetches GPUI from the zed git repository and takes a while. It
 needs the usual Wayland/Vulkan development packages.
 
+## Workflow
+
+`.flow/workflow.toml` is this repository's workflow template for Warp Flow. It
+runs the plan through analysis and approval, builds each task in a worktree,
+checks the same things CI does — version consistency, formatting, clippy and
+the tests — reviews, bumps once with `scripts/bump.py`, merges with the named
+conflict and gate-repair steps, writes the closing summary, and waits for
+result approval before cleanup removes the task branches.
+
 ## What it does
 
 - **One notes store on disk**: `~/notes`, one repository per folder under

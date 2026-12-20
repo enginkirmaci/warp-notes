@@ -1,0 +1,221 @@
+schema = 3
+name = "implement"
+revision = 1
+max_parallel = 2
+
+# Warp Notes follows warp-flow's current pipeline: read the request once and
+# approve the plan, build each task in its own worktree, run the repository's
+# own checks cheapest first, review, bump once, merge with named repair steps,
+# then let a person approve the closing report before cleanup removes the
+# task branches.
+
+# ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
+[[step]]
+id = "analyze"
+kind = "harness"
+enabled = true
+skill = "analyze"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+produces = "spec.md"
+per_task = false
+push = false
+
+# HITL #1: the plan is approved before any task work starts.
+[[step]]
+id = "approve-plan"
+kind = "question"
+enabled = true
+per_task = false
+push = false
+
+[[step.edges]]
+to = "analyze"
+when = "answer_no"
+max = 2
+
+# ═══ 2. IMPLEMENTATION ════════════════════════════════════════════════════
+[[step]]
+id = "code"
+kind = "harness"
+enabled = true
+skill = "code"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+per_task = true
+push = false
+
+# ═══ 3. DETERMINISTIC GATES ═══════════════════════════════════════════════
+# These are the app repo's CI checks (Version consistency, fmt, clippy,
+# tests), cheapest first. Each gate names the step it measures so the task
+# lane hangs off `code` instead of the plan above it.
+[[step]]
+id = "version"
+kind = "gate"
+enabled = true
+command = "python3 scripts/version.py check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["code"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
+[[step]]
+id = "fmt"
+kind = "gate"
+enabled = true
+command = "cargo fmt --all --check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["version"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
+[[step]]
+id = "clippy"
+kind = "gate"
+enabled = true
+command = "cargo clippy --locked --all-targets -- -D warnings"
+cwd = "."
+timeout_secs = 1800
+depends_on = ["fmt"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 2
+
+[[step]]
+id = "test"
+kind = "gate"
+enabled = true
+command = "cargo test --locked"
+cwd = "."
+timeout_secs = 1800
+depends_on = ["clippy"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 2
+
+# ═══ 4. AI REVIEW ═════════════════════════════════════════════════════════
+# Only runs when every gate is green. A `changes` verdict sends the task back
+# to `code` with a bounded budget; people can also request changes from the
+# Changes desk on the same edge and budget.
+[[step]]
+id = "review"
+kind = "harness"
+enabled = true
+skill = "review"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+produces = "review.md"
+depends_on = ["test"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 3
+
+# ═══ 5. VERSION + MERGE ═══════════════════════════════════════════════════
+# The bump gate moves PATCH once on main before the queue lands anything
+# (ADR-0019). It names nothing, so it is the join under the whole task lane
+# and is not per task.
+[[step]]
+id = "bump"
+kind = "gate"
+enabled = true
+command = "python3 scripts/bump.py"
+cwd = "."
+timeout_secs = 300
+per_task = false
+push = false
+
+[[step]]
+id = "merge"
+kind = "merge"
+enabled = true
+per_task = true
+mode = "local"
+push = false
+on_conflict = "resolve-conflict"
+on_gate_failed = "fix-gates"
+
+[[step]]
+id = "resolve-conflict"
+kind = "harness"
+enabled = true
+skill = "merge-conflict"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+depends_on = ["merge"]
+per_task = true
+push = false
+
+# The failed gate's output already names the target, so `high` is enough.
+[[step]]
+id = "fix-gates"
+kind = "harness"
+enabled = true
+skill = "code"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+depends_on = ["merge"]
+per_task = true
+push = false
+
+# ═══ 6. SUMMARY + FINAL HUMAN APPROVAL ════════════════════════════════════
+# summary.md is a review package for a person; it is written and read while
+# the merged tasks' branches still exist.
+[[step]]
+id = "summary"
+kind = "harness"
+enabled = true
+skill = "summary"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+depends_on = ["merge"]
+produces = "summary.md"
+per_task = false
+push = false
+
+# HITL #2: a `no` holds the result (no edge) so a person can look at the work
+# and approve it later from the Run or Changes desk; cleanup waits for yes.
+[[step]]
+id = "approve-result"
+kind = "question"
+enabled = true
+depends_on = ["summary"]
+per_task = false
+push = false
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+enabled = true
+depends_on = ["approve-result"]
+per_task = false
+push = false
