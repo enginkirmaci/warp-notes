@@ -3,6 +3,7 @@
 **Status:** ready-for-agent
 **Category:** enhancement
 **Blocked by:** None
+**Branch:** agent/01-fill-the-detail-pane-with-the-note-body-and-t
 
 ## What to build
 
