@@ -58,17 +58,27 @@ Sıra önemli: 1 olmadan 2 yanlış durum gösterir; 2 olmadan 3 keşfedilemez b
 - **Task göstergesi:** Task satırında buton "Task" (basılı); tamamlanma durumu notun içindeki kutuda kalır.
 - **Dolu satırda H1:** Satır dönüştürülür; ikinci basış geri alır.
 
+## İkinci Dilim — `/` Menüsü, Highlight, Dipnot
+
+İlk dilimde sonraya bırakılan üç kapı bu dilimde açıldı.
+
+- **Slash menüsü.** Yalnızca satır başında (sütun 0) `/` yazınca açılır; kod bloğu, frontmatter ve tablo satırlarında sıradan metindir. Yazılan `/sorgu` kabul edilene kadar notta kalır. Menü 18 komut sunar (H1–H3, listeler, alıntı, kod bloğu, ayraç, tablo, callout, dipnot, highlight ve satır içi biçimler). `↑↓` gezinir, `Enter`/`Tab` kabul eder, `Esc` o token'ı susturur; satıra tıklamak da kabul eder. Kabul, token'ı silip komutu tek geri alma adımında uygular; editör odağı taşınmaz ve scrim yoktur. `[[` bağlantı tamamlayıcısı ile aynı anda açılmaz.
+- **Highlight.** `Format::Highlight`, `==metin==` sarmasını mevcut satır içi biçim yoluyla uygular; parser ve çizim zaten destekliyordu. Slash ve Ekle menülerinde yer alır; toolbar'a yeni buton eklenmedi.
+- **Dipnot.** Seçim `[^N]` ile değiştirilir; N, belgedeki mevcut referans ve tanımların en küçük boş pozitif tam sayısıdır. Belge sonuna `[^N]: ` tanımı boş satırla ayrılarak eklenir; imleç gövdede referansın hemen ardında kalır. Tek geri alma adımıdır.
+- **Ekle menüsü.** Tablo ve Callout'un yanına Highlight ve Footnote satırları eklendi.
+
+Bu dilimde bilinçli olarak yok: dipnot referansına tıklayıp tanıma atlama, highlight için ayrı toolbar butonu ve yeni kısayol seti.
+
 ## Not Doing (and Why)
 
 - **Yüzen seçim toolbar'ı** — "her kullanıcı" keşfedilebilirlik hedefiyle çalışır; kalıcı toolbar'ın alternatifi, eki değil.
 - **Toolbar'ı tamamen silmek** — aynı sebep; ayrıca mevcut görsel dil ve yeni kullanıcı beklentisi.
-- **Slash menüsü** — görünür "Ekle" keşfedilebilirlik için daha güçlü; klavye kısayolu isteyen için sonraki dilim.
-- **Highlight** — parser ve render değişikliği gerektiriyor; Tablo/Callout zaten çiziliyor.
 - **Task metadata (tarih, öncelik, filtre)** — akış oturmadan kapsamı büyütür.
 - **İkinci motoru koruyup iki yeri ayrı düzeltmek** — teknik borcu büyütür; asıl hata kaynağı bu ikilik.
 
 ## Open Questions
 
-- İlk dilimden sonra `/` menüsü gerçekten gerekli mi, yoksa "Ekle" yeterli mi?
+- Dipnot referansına tıklayıp tanıma atlama istenir mi; yoksa ekleme ve çizim yeterli mi?
+- Tablo hücresindeki dipnot referansları numaralandırmaya sayılmalı mı? (Şu an sayılmıyor; parser onları referans olarak çiziyor.)
 - Etkin durum testinde kullanıcılar tamamlanmış task için ayrı "Done" durumu isterse gösterge gözden geçirilmeli.
 - Yeni kısayol seti (ör. Ctrl+Alt+1/2/3) suite genelinde çakışma analiziyle ayrı bir karar.

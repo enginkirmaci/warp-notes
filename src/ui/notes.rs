@@ -32,6 +32,7 @@ mod notices;
 mod palette;
 mod probe;
 mod recovery;
+mod slash_menu;
 mod store;
 mod tabs;
 mod templates;
@@ -47,6 +48,7 @@ use link_completion::{
     LinkCompletionAccept, LinkCompletionDismiss, LinkCompletionDown, LinkCompletionUp,
 };
 use palette::{FOLDER_PICKER_ROW_PAD, FolderPicker, PALETTE_ROW_PAD, PaletteItem};
+use slash_menu::{SlashMenuAccept, SlashMenuDismiss, SlashMenuDown, SlashMenuUp};
 use templates::{CreateMenu, TemplateMenu};
 use titlebar::{Notice, OpenTab, collect_note_names};
 use tree::ListScope;
@@ -301,6 +303,16 @@ pub struct NotesPage {
     link_completion_suppressed: Option<usize>,
     link_completion_query: String,
     link_completion_selected: usize,
+    /// The `/` command menu: the slash byte at column 0 of a normal line, the
+    /// query typed after it, the Escape suppression that keeps one dismissed
+    /// token from reopening, and the selected row.
+    slash_menu_anchor: Option<usize>,
+    slash_menu_suppressed: Option<usize>,
+    slash_menu_query: String,
+    slash_menu_selected: usize,
+    /// The slash list's scroll handle: the catalog is longer than the card's
+    /// row cap, so the selected row has to be kept in view.
+    slash_menu_scroll: UniformListScrollHandle,
     /// Bumped by every rename's link pass. The pass walks the whole scope on
     /// the background executor; only the newest one may report, so a second
     /// rename never lands the first one's count over it.
@@ -607,9 +619,13 @@ impl NotesPage {
         // at equal depth the later registration is what claims the key, and
         // the picker propagates whenever it has nothing to accept.
         link_completion::ensure_keys_bound(cx);
+        // after the link picker's: the slash keys run first while the slash
+        // menu has rows and propagate to the link picker or the editor
+        slash_menu::ensure_keys_bound(cx);
         let editor_focus = editor.read(cx).focus_handle().clone();
         cx.on_blur(&editor_focus, window, |this, _, cx| {
             this.cancel_link_completion(cx);
+            this.cancel_slash_menu(cx);
         })
         .detach();
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find in note…"));
@@ -682,6 +698,7 @@ impl NotesPage {
                 LiveEditorEvent::Change => {
                     this.schedule_autosave(cx);
                     this.observe_link_completion(cx);
+                    this.observe_slash_menu(cx);
                 }
             },
         )
@@ -825,6 +842,11 @@ impl NotesPage {
             link_completion_suppressed: None,
             link_completion_query: String::new(),
             link_completion_selected: 0,
+            slash_menu_anchor: None,
+            slash_menu_suppressed: None,
+            slash_menu_query: String::new(),
+            slash_menu_selected: 0,
+            slash_menu_scroll: UniformListScrollHandle::default(),
             link_rewrite_generation: 0,
             rename_pending: None,
             expanded,
@@ -1364,6 +1386,29 @@ impl Render for NotesPage {
                     cx.propagate();
                 }
             }))
+            // The `/` menu claims the same keys only while it has rows; a
+            // handler that finds nothing propagates, so the link picker and
+            // then the editor's own keys stay in line.
+            .on_action(cx.listener(|this, _: &SlashMenuUp, _window, cx| {
+                if !this.slash_menu_up(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SlashMenuDown, _window, cx| {
+                if !this.slash_menu_down(cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SlashMenuAccept, window, cx| {
+                if !this.slash_menu_accept(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SlashMenuDismiss, _window, cx| {
+                if !this.slash_menu_dismiss(cx) {
+                    cx.propagate();
+                }
+            }))
             .child(self.render_titlebar(window, cx))
             .child(
                 div()
@@ -1381,6 +1426,11 @@ impl Render for NotesPage {
         // The inline `[[` picker hangs over the editor but under the modal
         // layer and the row menus added below.
         if let Some(popup) = self.render_link_completion(window, cx) {
+            root = root.child(popup);
+        }
+        // the `/` menu hangs at the caret like the `[[` picker; it is a
+        // non-modal popover and yields to any modal card above the page
+        if let Some(popup) = self.render_slash_menu(window, cx) {
             root = root.child(popup);
         }
         // the search results float over the panes, under the title bar field

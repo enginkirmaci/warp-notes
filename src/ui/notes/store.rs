@@ -468,6 +468,7 @@ impl NotesPage {
                             self.editor
                                 .update(cx, |state, cx| state.set_value(text, window, cx));
                             self.cancel_link_completion(cx);
+                            self.cancel_slash_menu(cx);
                             reloaded = true;
                             self.notice(cx, NoticeKind::Info, "note reloaded from disk");
                         }

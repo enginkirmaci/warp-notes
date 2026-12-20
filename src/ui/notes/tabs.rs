@@ -66,6 +66,7 @@ impl NotesPage {
     ) {
         self.tab_menu = None;
         self.cancel_link_completion(cx);
+        self.cancel_slash_menu(cx);
         if let Some(index) = self.open_tabs.iter().position(|tab| tab.path == path) {
             // a deliberate open keeps the tab it lands on
             let mut kept = false;

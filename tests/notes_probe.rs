@@ -11821,6 +11821,15 @@ impl ToolbarProbe {
         self.cx.run_until_parked();
         draw_twice(self.cx);
     }
+
+    /// Dispatches the editor's own Undo action, the way the kit stores it.
+    fn undo(&mut self) {
+        self.cx.update(|window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::base::input::Undo), cx);
+        });
+        self.cx.run_until_parked();
+        draw_twice(self.cx);
+    }
 }
 
 /// An empty line is a starting point, not a no-op: clicking H1 writes the
@@ -12311,6 +12320,395 @@ fn insert_menu_closes_when_the_note_tab_closes(cx: &mut TestAppContext) {
             .read_with(probe.cx, |page, _| page.open_note_path()),
         None,
         "the note tab is closed"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Typing `/` at column 0 opens the slash menu with the token still in the
+/// document; Enter accepts the filtered H1 command, removes the token, starts
+/// the heading at the empty line, and typing continues in it.
+#[gpui::test]
+fn slash_menu_opens_at_line_start_and_applies_h1(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-h1", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/h1");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h1",
+        "the slash token stays in the document until accepted"
+    );
+    assert!(
+        probe.has("slash-menu"),
+        "typing / at column 0 opens the slash menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the slash menu takes no focus from the editor"
+    );
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "Enter accepts H1 and removes the slash token"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret rests right after the accepted heading marker"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "accepting a command closes the slash menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after accepting"
+    );
+    probe.type_text("Heading");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# Heading",
+        "typing continues inside the accepted heading"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// An empty query lists the catalog in order; Down moves the selection to the
+/// second row (H2) and Enter accepts it.
+#[gpui::test]
+fn slash_menu_down_arrow_accepts_the_second_command(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-down", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/");
+    assert!(
+        probe.has("slash-menu"),
+        "an empty slash query shows the full catalog"
+    );
+    probe.keys("down enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n## ",
+        "Down selects H2 and Enter accepts it"
+    );
+    assert_eq!(
+        probe.selection(),
+        9..9,
+        "the caret rests right after the H2 marker"
+    );
+    assert!(!probe.has("slash-menu"), "accepting closes the slash menu");
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after accepting"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Typing filters the rows; a mouse click accepts the filtered row, removes
+/// the token, inserts the footnote reference and definition, and leaves focus
+/// in the editor.
+#[gpui::test]
+fn slash_menu_filters_and_mouse_click_accepts(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-filter-click", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/foot");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/foot",
+        "the slash token stays in the document until accepted"
+    );
+    assert!(probe.has("slash-menu"), "the slash menu stays open");
+    assert!(
+        probe.has("slash-menu-footnote"),
+        "the query filters to Footnote"
+    );
+    assert!(
+        !probe.has("slash-menu-h1"),
+        "non-matching rows are filtered out"
+    );
+    probe.click("slash-menu-footnote");
+    assert_eq!(
+        probe.value(),
+        "alpha\n[^1]\n\n[^1]: ",
+        "Footnote replaces the token with a reference and a definition"
+    );
+    assert_eq!(
+        probe.selection(),
+        10..10,
+        "the caret lands right after the inserted reference"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "clicking a row closes the slash menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after the click accept"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// `/table` accepted from the slash menu replaces the token with the 2x2
+/// table (header, delimiter, two body rows) and puts the caret in the first
+/// header cell.
+#[gpui::test]
+fn slash_menu_table_replaces_the_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-table", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/table");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    let value = probe.value();
+    assert_eq!(
+        value, "alpha\n|   |   |\n| --- | --- |\n|   |   |\n|   |   |",
+        "Table replaces the token with the four-line table"
+    );
+    assert!(
+        !value.contains("/table"),
+        "the accepted slash token is removed: {value:?}"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret lands in the first header cell"
+    );
+    assert!(!probe.has("slash-menu"), "accepting closes the slash menu");
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after accepting"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// `/highlight` on an empty line wraps the empty line in `====` with the
+/// caret between the marks; typing fills the highlight.
+#[gpui::test]
+fn slash_menu_highlight_accepts_a_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-highlight", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/highlight");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n====",
+        "Highlight removes the token and wraps the empty line"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret sits between the highlight marks"
+    );
+    assert!(!probe.has("slash-menu"), "accepting closes the slash menu");
+    probe.type_text("mark");
+    assert_eq!(
+        probe.value(),
+        "alpha\n==mark==",
+        "typing fills the accepted highlight"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Escape dismisses the menu but leaves the token alone, and typing a query
+/// that would otherwise match does not reopen the suppressed token; removing
+/// the token and typing a fresh `/` opens it again.
+#[gpui::test]
+fn slash_menu_escape_dismisses_and_typing_does_not_reopen(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-escape", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("escape");
+    assert!(!probe.has("slash-menu"), "Escape dismisses the slash menu");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/",
+        "Escape leaves the slash token in the document"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Escape"
+    );
+    probe.type_text("h1");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h1",
+        "typing continues after the dismissed slash"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "typing after Escape must not reopen the suppressed slash token, even for a matching query"
+    );
+    probe.keys("backspace backspace backspace");
+    assert_eq!(
+        probe.value(),
+        "alpha\n",
+        "removing the token removes the suppressed slash"
+    );
+    probe.type_text("/");
+    assert_eq!(probe.value(), "alpha\n/");
+    assert!(
+        probe.has("slash-menu"),
+        "a fresh slash after removing the token reopens the menu"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// A slash typed inside a fenced code block is ordinary code text: no menu
+/// opens and the token stays in the buffer.
+#[gpui::test]
+fn slash_menu_does_not_open_inside_a_code_fence(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-code-fence", "```\n\n```\n");
+    probe.caret(4);
+    probe.type_text("/h1");
+    assert_eq!(
+        probe.value(),
+        "```\n/h1\n```\n",
+        "the slash and query stay as code text"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "no slash menu opens inside a fenced code block"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Accepting a slash command is one undoable edit: one Undo restores the
+/// `/h1` token and the caret that sat after it. The restored token may be
+/// re-detected by the menu, so this asserts the text/selection only.
+#[gpui::test]
+fn slash_menu_accept_is_one_undo_step(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-undo", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/h1");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "the accepted H1 transformed the line"
+    );
+    assert_eq!(probe.selection(), 8..8);
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h1",
+        "one Undo restores the removed slash token"
+    );
+    assert_eq!(
+        probe.selection(),
+        9..9,
+        "one Undo restores the caret after the restored token"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The Ekle menu's Highlight row wraps the editor selection in `==` marks,
+/// closes the menu, and returns the keyboard to the editor.
+#[gpui::test]
+fn insert_menu_highlight_wraps_the_selection(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-highlight", "word\n");
+    probe.select(0..4);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the Ekle menu opens");
+    assert!(
+        probe.has("insert-menu-highlight"),
+        "the Ekle menu lists Highlight"
+    );
+    probe.click("insert-menu-highlight");
+    assert_eq!(
+        probe.value(),
+        "==word==\n",
+        "Highlight wraps the editor selection"
+    );
+    assert!(
+        !probe.has("insert-menu"),
+        "the row click closes the Ekle menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after Highlight"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The Ekle menu's Footnote row inserts `[^1]` at the caret and appends the
+/// matching definition, leaving the caret after the reference.
+#[gpui::test]
+fn insert_menu_footnote_inserts_reference_and_definition(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-footnote", "alpha\n");
+    probe.caret(5);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the Ekle menu opens");
+    assert!(
+        probe.has("insert-menu-footnote"),
+        "the Ekle menu lists Footnote"
+    );
+    probe.click("insert-menu-footnote");
+    assert_eq!(
+        probe.value(),
+        "alpha[^1]\n\n[^1]: ",
+        "Footnote inserts the reference at the caret and the definition at the end"
+    );
+    assert_eq!(
+        probe.selection(),
+        9..9,
+        "the caret lands right after the inserted reference"
+    );
+    assert!(
+        !probe.has("insert-menu"),
+        "the row click closes the Ekle menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after Footnote"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Tab accepts the highlighted slash command just like Enter, removing the
+/// token and applying H1.
+#[gpui::test]
+fn slash_menu_tab_accepts_the_command(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-tab", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/h1");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("tab");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "Tab accepts the slash command and removes the token"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret rests right after the accepted heading marker"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "accepting with Tab closes the slash menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Tab accept"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// A slash that is not at column 0 does not open the menu.
+#[gpui::test]
+fn slash_menu_does_not_open_mid_line(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-midline", "alpha\n");
+    probe.caret(5);
+    probe.type_text("/h1");
+    assert_eq!(
+        probe.value(),
+        "alpha/h1\n",
+        "the slash and query stay as ordinary text mid-line"
+    );
+    assert!(
+        !probe.has("slash-menu"),
+        "the slash trigger only fires at column 0 of a line"
     );
     let _ = std::fs::remove_dir_all(&probe.home);
 }

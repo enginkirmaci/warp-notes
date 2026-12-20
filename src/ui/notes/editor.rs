@@ -130,6 +130,8 @@ pub(super) struct InsertMenu {
 pub(super) enum InsertKind {
     Table,
     Callout,
+    Highlight,
+    Footnote,
 }
 
 /// The toolbar's block state, keyed by the open note, the editor revision and
@@ -377,6 +379,8 @@ impl NotesPage {
             match kind {
                 InsertKind::Table => state.insert_table(cx),
                 InsertKind::Callout => state.insert_callout(cx),
+                InsertKind::Highlight => state.apply_format(Format::Highlight, cx),
+                InsertKind::Footnote => state.insert_footnote(cx),
             }
             state.focus(window, cx);
         });
@@ -414,6 +418,22 @@ impl NotesPage {
                 None,
                 cx.listener(|this, _, window, cx| {
                     this.insert_block(InsertKind::Callout, window, cx);
+                }),
+            ))
+            .child(super::dialogs::menu_item(
+                "insert-menu-highlight",
+                "Highlight",
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.insert_block(InsertKind::Highlight, window, cx);
+                }),
+            ))
+            .child(super::dialogs::menu_item(
+                "insert-menu-footnote",
+                "Footnote",
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.insert_block(InsertKind::Footnote, window, cx);
                 }),
             ));
         div()

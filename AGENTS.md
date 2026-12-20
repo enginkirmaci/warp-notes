@@ -213,6 +213,19 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   The `fmt-insert` Ekle menu is a non-focus popover over a scrim: the editor
   keeps the keyboard, and the menu closes on Escape, an outside click, a note
   switch, or a change to the editor revision/selection.
+- **Slash commands are a line-start keyboard door.**
+  `src/ui/notes/slash_menu.rs` owns the menu: a `/` at column 0 of a normal
+  line opens the catalog, the parser guard keeps code, frontmatter and table
+  lines ordinary text, and the token stays in the note until accepted. Accept
+  removes it and runs the kit op in one undo step (`apply_format_removing` for
+  formats, the kit insert for Table/Callout/Footnote); every row returns focus
+  to the editor. The menu is a non-focus popover with no scrim; its
+  Up/Down/Enter/Tab/Escape bindings are registered after link completion's and
+  propagate when no menu has rows, and the two pickers never coexist. Escape
+  suppresses that token until it is removed; the menu closes on blur, note
+  switch/reload, overlay or leaving the token. Highlight and Footnote are also
+  Ekle-menu rows; Footnote numbering and the appended definition live in the
+  kit's `insert_footnote`, not here.
 - **No new external crate for UI shapes.** Reuse the kit's field/menu/
   text-menu controls and the app's own overlay shell; the quick-open card, the
   command palette, the folder picker and the search results all share it.
@@ -240,7 +253,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   hand and never touches the disk. The pinned scope keeps pin order and is
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
-  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,link_completion,tabs,dialogs,`
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,link_completion,slash_menu,tabs,dialogs,`
   `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
   and `src/ui/notes/titlebar/` is a directory module of its own
   (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the
