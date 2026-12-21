@@ -13080,3 +13080,699 @@ fn slash_menu_format_undo_after_caret_move_inside_the_token_returns_its_end(
     );
     let _ = std::fs::remove_dir_all(&probe.home);
 }
+
+/// One-key AI spike: replacing a selected passage is one undoable edit. The
+/// normal autosave writes the replacement, and one Ctrl+Z after that autosave
+/// puts the original back on disk. Undo history is per-open-buffer (see the
+/// `set_value` path); this probe does not claim it survives a reload.
+#[gpui::test]
+fn selection_rewrite_is_one_undo_across_autosave(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(
+        cx,
+        "warpnotes-probe-ai-rewrite-undo",
+        "# Note\n\nHello **world**.\n",
+    );
+    let note = probe.home.join("notes/projects/alpha/note.md");
+    probe.select(8..24);
+    assert_eq!(probe.selection(), 8..24, "the passage is selected");
+
+    let editor = probe
+        .page
+        .read_with(probe.cx, |page, _| page.editor_handle().clone());
+    probe.cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.insert("Hi **world**.", window, cx);
+        });
+    });
+    probe.cx.run_until_parked();
+    assert_eq!(probe.value(), "# Note\n\nHi **world**.\n");
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "# Note\n\nHello **world**.\n",
+        "the write waits for the autosave debounce"
+    );
+
+    probe
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    probe.cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "# Note\n\nHi **world**.\n",
+        "the normal autosave writes the replacement"
+    );
+
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "# Note\n\nHello **world**.\n",
+        "one Ctrl+Z restores the original selection"
+    );
+    probe
+        .cx
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    probe.cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "# Note\n\nHello **world**.\n",
+        "the restore is autosaved and survives a reload"
+    );
+
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "# Note\n\nHello **world**.\n",
+        "the replacement was one undo step; no earlier edit remains"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+mod ai_rewrite_probe {
+    use super::*;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use warpui_kit_platform::ai_action::Availability;
+
+    fn executable(path: &Path) {
+        std::fs::write(path, "").expect("write fake executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(path, permissions).expect("chmod");
+        }
+    }
+
+    /// A fake installed Agent: registry entry + companion beside the GUI.
+    fn install_fake_agent(home: &Path) {
+        let warp = home.join(".warp");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&warp).expect("warp dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let gui = bin.join("warp-agent");
+        executable(&gui);
+        executable(&bin.join("warp-agent-cli"));
+        let registry = serde_json::json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": gui.to_string_lossy() }
+        });
+        std::fs::write(
+            warp.join("apps.json"),
+            serde_json::to_vec(&registry).expect("registry json"),
+        )
+        .expect("write registry");
+    }
+
+    struct FakeAgentDoor {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeAgentDoor {
+        fn start(home: &Path, result: &'static str) -> Self {
+            Self::start_with_gate(home, result, None)
+        }
+
+        fn start_with_gate(
+            home: &Path,
+            result: &'static str,
+            gate: Option<Arc<AtomicBool>>,
+        ) -> Self {
+            let dir = home.join(".warp/agent");
+            std::fs::create_dir_all(&dir).expect("agent dir");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake agent");
+            let port = listener.local_addr().expect("fake agent addr").port();
+            let token = "probe-token".to_owned();
+            std::fs::write(dir.join("ipc.port"), port.to_string()).expect("write port");
+            std::fs::write(dir.join("ipc.token"), &token).expect("write token");
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let prompts = Arc::new(Mutex::new(Vec::new()));
+            let prompts_thread = Arc::clone(&prompts);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled_thread = Arc::clone(&cancelled);
+            let handle = thread::spawn(move || {
+                listener
+                    .set_nonblocking(true)
+                    .expect("nonblocking fake agent");
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let token = token.clone();
+                            let prompts = Arc::clone(&prompts_thread);
+                            let gate = gate.clone();
+                            let cancelled = Arc::clone(&cancelled_thread);
+                            thread::spawn(move || {
+                                serve(stream, &token, result, prompts, gate, cancelled)
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+                prompts,
+            }
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().expect("prompts").clone()
+        }
+    }
+
+    impl Drop for FakeAgentDoor {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve(
+        stream: TcpStream,
+        token: &str,
+        result: &str,
+        prompts: Arc<Mutex<Vec<String>>>,
+        gate: Option<Arc<AtomicBool>>,
+        cancelled: Arc<AtomicBool>,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let mut reader = BufReader::new(stream);
+        let mut write = reader.get_ref().try_clone().expect("clone fake stream");
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(auth) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            return;
+        };
+        if auth.get("auth").and_then(|value| value.as_str()) != Some(token) {
+            let _ = writeln!(write, "{}", serde_json::json!({"ok": false}));
+            return;
+        }
+        let _ = writeln!(write, "{}", serde_json::json!({"ok": true}));
+        let mut next_run = 0u64;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                return;
+            };
+            let id = frame
+                .get("id")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            let reply = match frame.get("cmd").and_then(|value| value.as_str()) {
+                Some("ping") => serde_json::json!({
+                    "id": id, "ok": true, "version": 4, "app": "warp-agent"
+                }),
+                Some("run-prompt") => {
+                    next_run += 1;
+                    if let Some(prompt) = frame.get("prompt").and_then(|value| value.as_str()) {
+                        prompts.lock().expect("prompts").push(prompt.to_owned());
+                    }
+                    serde_json::json!({
+                        "id": id, "ok": true, "run": format!("run-{next_run}"), "state": "queued"
+                    })
+                }
+                Some("run") => {
+                    let running = gate
+                        .as_ref()
+                        .is_some_and(|gate| !gate.load(Ordering::SeqCst));
+                    if cancelled.load(Ordering::SeqCst) {
+                        serde_json::json!({
+                            "id": id,
+                            "ok": true,
+                            "run": frame.get("run").cloned().unwrap_or(serde_json::Value::Null),
+                            "state": "cancelled"
+                        })
+                    } else if running {
+                        serde_json::json!({
+                            "id": id,
+                            "ok": true,
+                            "run": frame.get("run").cloned().unwrap_or(serde_json::Value::Null),
+                            "state": "running"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": id,
+                            "ok": true,
+                            "run": frame.get("run").cloned().unwrap_or(serde_json::Value::Null),
+                            "state": "completed",
+                            "result": result
+                        })
+                    }
+                }
+                Some("cancel") => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    serde_json::json!({
+                        "id": id,
+                        "ok": true,
+                        "run": frame.get("run").cloned().unwrap_or(serde_json::Value::Null),
+                        "state": "cancelled"
+                    })
+                }
+                _ => serde_json::json!({"id": id, "ok": false, "error": "unknown: command"}),
+            };
+            if writeln!(write, "{}", reply).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    }
+
+    fn wait_until(
+        cx: &mut VisualTestContext,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) -> bool {
+        (0..400).any(|_| {
+            cx.run_until_parked();
+            if ready(cx) {
+                true
+            } else {
+                thread::sleep(Duration::from_millis(5));
+                false
+            }
+        })
+    }
+
+    #[gpui::test]
+    fn the_command_is_disabled_without_a_selection_and_enabled_with_one(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-state",
+            "# Note\n\nHello **world**.\n",
+        );
+        let _home = HomeSwap::set(&probe.home);
+        install_fake_agent(&probe.home);
+
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let states = probe.page.read_with(probe.cx, |page, cx| {
+            page.command_palette_states_for_probe(cx)
+        });
+        let (_, enabled, reason) = states
+            .iter()
+            .find(|(label, _, _)| label == "Rewrite selection with Agent")
+            .expect("the rewrite command is listed");
+        assert!(!enabled, "no selection disables the command");
+        assert_eq!(*reason, Some("Select text to rewrite"));
+
+        probe.cx.simulate_keystrokes("escape");
+        draw(probe.cx);
+        probe.select(8..24);
+
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let ready = wait_until(probe.cx, |cx| {
+            probe
+                .page
+                .read_with(cx, |page, cx| page.command_palette_states_for_probe(cx))
+                .iter()
+                .any(|(label, enabled, _)| label == "Rewrite selection with Agent" && *enabled)
+        });
+        assert!(
+            ready,
+            "the command enables once the selection and Agent are ready"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn the_open_note_menu_offers_the_disabled_rewrite_row_with_a_reason(cx: &mut TestAppContext) {
+        let probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-menu",
+            "# Note\n\nHello **world**.\n",
+        );
+        let _home = HomeSwap::set(&probe.home);
+        install_fake_agent(&probe.home);
+
+        click(probe.cx, "note-verbs");
+        draw(probe.cx);
+        assert!(
+            bounds(probe.cx, "notes-menu-rewrite-selection-disabled").is_some(),
+            "the open note's menu carries the disabled rewrite row"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn a_rewrite_through_the_door_applies_one_undoable_edit(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-apply",
+            "# Note\n\nHello **world**.\n",
+        );
+        let _home = HomeSwap::set(&probe.home);
+        install_fake_agent(&probe.home);
+        let door = FakeAgentDoor::start(&probe.home, "Hi **world**.");
+        probe.page.update(probe.cx, |page, cx| {
+            page.refresh_ai_availability_for_probe(cx)
+        });
+        probe.select(8..24);
+
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let ready = wait_until(probe.cx, |cx| {
+            probe
+                .page
+                .read_with(cx, |page, cx| page.command_palette_states_for_probe(cx))
+                .iter()
+                .any(|(label, enabled, _)| label == "Rewrite selection with Agent" && *enabled)
+        });
+        assert!(ready, "availability and selection enable the command");
+        probe.cx.simulate_keystrokes("enter");
+        draw(probe.cx);
+        let applied = wait_until(probe.cx, |cx| {
+            probe.page.read_with(cx, |page, cx| {
+                !page.ai_rewrite_in_flight_for_probe()
+                    && page.editor_value(cx) == "# Note\n\nHi **world**.\n"
+            })
+        });
+        assert!(
+            applied,
+            "the rewrite applied: value={:?}, fallback={:?}, notice={:?}",
+            probe.value(),
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_fallback_for_probe()),
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.notice_text_for_probe()),
+        );
+        assert_eq!(probe.value(), "# Note\n\nHi **world**.\n");
+        assert!(
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.has_ai_undo_watch_for_probe()),
+            "the applied rewrite is watching for an immediate undo"
+        );
+        let notice = probe
+            .page
+            .read_with(probe.cx, |page, _| page.notice_text_for_probe());
+        assert_eq!(
+            notice.as_deref(),
+            Some("Selection rewritten with Agent — Ctrl+Z to undo")
+        );
+        let notice_text = notice.as_deref().unwrap_or("");
+        assert!(
+            !notice_text.contains("Hello") && !notice_text.contains("Hi"),
+            "the toast never carries the selection or the answer"
+        );
+        let prompt = door.prompts().join("\n");
+        assert!(
+            prompt.contains("Hello **world**."),
+            "the selection was sent"
+        );
+        assert!(
+            !prompt.contains("notes/projects/"),
+            "the note path is not sent"
+        );
+        probe.cx.executor().advance_clock(Duration::from_secs(2));
+        probe.cx.run_until_parked();
+        let note = probe.home.join("notes/projects/alpha/note.md");
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "# Note\n\nHi **world**.\n",
+            "autosave writes the replacement"
+        );
+        probe.undo();
+        assert_eq!(probe.value(), "# Note\n\nHello **world**.\n");
+        assert!(
+            !probe
+                .page
+                .read_with(probe.cx, |page, _| page.has_ai_undo_watch_for_probe()),
+            "the undo consumed the watch"
+        );
+        probe.cx.executor().advance_clock(Duration::from_secs(2));
+        probe.cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "# Note\n\nHello **world**.\n",
+            "the restore is autosaved"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn a_changed_selection_shows_a_read_only_result_instead_of_applying(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-race",
+            "# Note\n\nHello **world**.\n",
+        );
+        let page = probe.page.clone();
+        probe.page.update(probe.cx, |page, _| {
+            page.set_ai_availability_for_probe(Availability::Ready);
+        });
+        probe.select(8..24);
+        assert!(
+            probe.cx.update(|window, cx| {
+                page.update(cx, |page, cx| page.start_ai_rewrite_for_probe(window, cx))
+            }),
+            "the rewrite is in flight"
+        );
+        draw(probe.cx);
+        assert!(
+            bounds(probe.cx, "notes-ai-rewrite-strip").is_some(),
+            "the busy strip is showing"
+        );
+
+        probe.select(0..6);
+        probe.cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.complete_ai_rewrite_for_probe("Hi **world**.", window, cx)
+            });
+        });
+        draw(probe.cx);
+        assert!(
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_fallback_for_probe())
+                .is_some(),
+            "the late answer is shown read-only"
+        );
+        assert_eq!(
+            probe.value(),
+            "# Note\n\nHello **world**.\n",
+            "a changed selection is never overwritten"
+        );
+        assert!(bounds(probe.cx, "notes-ai-fallback").is_some());
+        assert!(bounds(probe.cx, "notes-ai-rewrite-preview").is_some());
+        click(probe.cx, "notes-ai-dismiss");
+        draw(probe.cx);
+        assert!(
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_fallback_for_probe())
+                .is_none(),
+            "Dismiss closes the fallback"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn cancel_keeps_the_buffer_and_drops_the_result(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-cancel",
+            "# Note\n\nHello **world**.\n",
+        );
+        let page = probe.page.clone();
+        probe.page.update(probe.cx, |page, _| {
+            page.set_ai_availability_for_probe(Availability::Ready);
+        });
+        probe.select(8..24);
+        assert!(probe.cx.update(|window, cx| {
+            page.update(cx, |page, cx| page.start_ai_rewrite_for_probe(window, cx))
+        }));
+        draw(probe.cx);
+        assert!(
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_in_flight_for_probe())
+        );
+        click(probe.cx, "notes-ai-cancel");
+        draw(probe.cx);
+        assert!(
+            !probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_in_flight_for_probe()),
+            "Cancel clears the in-flight request"
+        );
+        assert_eq!(
+            probe.value(),
+            "# Note\n\nHello **world**.\n",
+            "a canceled answer never applies"
+        );
+        assert!(
+            probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_fallback_for_probe())
+                .is_none(),
+            "a canceled answer does not open the fallback"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn an_uninstalled_agent_disables_the_command_with_a_named_reason(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-missing",
+            "# Note\n\nHello **world**.\n",
+        );
+        let _home = HomeSwap::set(&probe.home);
+        // Deliberately no registry/companion under this HOME.
+        probe.select(8..24);
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let unavailable = wait_until(probe.cx, |cx| {
+            probe
+                .page
+                .read_with(cx, |page, cx| page.command_palette_states_for_probe(cx))
+                .iter()
+                .any(|(label, enabled, reason)| {
+                    label == "Rewrite selection with Agent"
+                        && !*enabled
+                        && *reason == Some("Warp Agent is not installed")
+                })
+        });
+        assert!(
+            unavailable,
+            "an uninstalled Agent disables the command with a named reason"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn an_oversized_selection_is_refused_before_any_request(cx: &mut TestAppContext) {
+        let body = format!("# Note\n\n{}", "x".repeat(9000));
+        let mut probe = toolbar_probe(cx, "warpnotes-probe-ai-oversize", &body);
+        probe.page.update(probe.cx, |page, _| {
+            page.set_ai_availability_for_probe(Availability::Ready);
+        });
+        probe.select(8..body.len());
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let states = probe.page.read_with(probe.cx, |page, cx| {
+            page.command_palette_states_for_probe(cx)
+        });
+        let (_, enabled, reason) = states
+            .iter()
+            .find(|(label, _, _)| label == "Rewrite selection with Agent")
+            .expect("the rewrite command is listed");
+        assert!(!enabled);
+        assert_eq!(*reason, Some("The selection is longer than 8 KiB"));
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn leaving_notes_cancels_an_in_flight_rewrite(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-leave",
+            "# Note\n\nHello **world**.\n",
+        );
+        let page = probe.page.clone();
+        probe.page.update(probe.cx, |page, _| {
+            page.set_ai_availability_for_probe(Availability::Ready);
+        });
+        probe.select(8..24);
+        assert!(probe.cx.update(|window, cx| {
+            page.update(cx, |page, cx| page.start_ai_rewrite_for_probe(window, cx))
+        }));
+        probe.cx.simulate_keystrokes("ctrl-,");
+        probe.cx.run_until_parked();
+        probe.cx.update(|window, cx| drop(window.draw(cx)));
+        assert!(
+            !probe
+                .page
+                .read_with(probe.cx, |page, _| page.ai_rewrite_in_flight_for_probe()),
+            "leaving the Notes section cancels the request"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+
+    #[gpui::test]
+    fn a_noop_answer_is_left_unchanged_without_an_undo_claim(cx: &mut TestAppContext) {
+        let mut probe = toolbar_probe(
+            cx,
+            "warpnotes-probe-ai-noop",
+            "# Note\n\nHello **world**.\n",
+        );
+        let _home = HomeSwap::set(&probe.home);
+        install_fake_agent(&probe.home);
+        let _door = FakeAgentDoor::start(&probe.home, "Hello **world**.");
+        probe.page.update(probe.cx, |page, cx| {
+            page.refresh_ai_availability_for_probe(cx)
+        });
+        probe.select(8..24);
+        probe.cx.simulate_keystrokes("ctrl-shift-p");
+        draw(probe.cx);
+        probe.cx.simulate_input("rewrite");
+        draw(probe.cx);
+        let ready = wait_until(probe.cx, |cx| {
+            probe
+                .page
+                .read_with(cx, |page, cx| page.command_palette_states_for_probe(cx))
+                .iter()
+                .any(|(label, enabled, _)| label == "Rewrite selection with Agent" && *enabled)
+        });
+        assert!(ready);
+        probe.cx.simulate_keystrokes("enter");
+        draw(probe.cx);
+        let noop = wait_until(probe.cx, |cx| {
+            probe
+                .page
+                .read_with(cx, |page, _| page.notice_text_for_probe())
+                .as_deref()
+                == Some("Selection left unchanged")
+        });
+        assert!(
+            noop,
+            "the no-op answer says the selection was left unchanged"
+        );
+        assert_eq!(probe.value(), "# Note\n\nHello **world**.\n");
+        assert!(
+            !probe
+                .page
+                .read_with(probe.cx, |page, _| page.has_ai_undo_watch_for_probe()),
+            "no undo step or undo claim is armed for an unchanged answer"
+        );
+        let _ = std::fs::remove_dir_all(&probe.home);
+    }
+}

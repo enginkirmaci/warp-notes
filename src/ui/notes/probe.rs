@@ -8,6 +8,7 @@ use gpui_kit::component::input::InputState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use warpui_kit_markdown::LiveEditorState;
+use warpui_kit_platform::ai_action::Availability;
 
 use super::NotesPage;
 use super::dialogs::PromptKind;
@@ -55,6 +56,67 @@ impl NotesPage {
     #[doc(hidden)]
     pub fn notice_text_for_probe(&self) -> Option<String> {
         self.notice.as_ref().map(|notice| notice.text.clone())
+    }
+
+    /// Sets the cached Agent availability outright for a headless probe.
+    #[doc(hidden)]
+    pub fn set_ai_availability_for_probe(&mut self, availability: Availability) {
+        self.ai_set_availability_for_probe(availability);
+    }
+
+    /// Re-runs the passive install check off the UI thread.
+    #[doc(hidden)]
+    pub fn refresh_ai_availability_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.ai_refresh_availability_for_probe(cx);
+    }
+
+    /// Whether an explicit rewrite is currently in flight.
+    #[doc(hidden)]
+    pub fn ai_rewrite_in_flight_for_probe(&self) -> bool {
+        self.ai_in_flight_for_probe()
+    }
+
+    /// The read-only fallback's `(reason, text)` when one is showing.
+    #[doc(hidden)]
+    pub fn ai_rewrite_fallback_for_probe(&self) -> Option<(String, String)> {
+        self.ai_fallback_for_probe()
+    }
+
+    /// Whether the just-applied rewrite is still waiting for an immediate
+    /// undo (a contentless `undone` usage line).
+    #[doc(hidden)]
+    pub fn has_ai_undo_watch_for_probe(&self) -> bool {
+        self.ai_undo_watch_for_probe()
+    }
+
+    /// The command palette's current rows: `(label, enabled, reason)`.
+    #[doc(hidden)]
+    pub fn command_palette_states_for_probe(
+        &self,
+        cx: &gpui::App,
+    ) -> Vec<(String, bool, Option<&'static str>)> {
+        self.command_states_for_probe(cx)
+    }
+
+    /// Starts a pending rewrite without the Agent runner (race/cancel probes).
+    #[doc(hidden)]
+    pub fn start_ai_rewrite_for_probe(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ai_start_rewrite_for_probe(window, cx)
+    }
+
+    /// Completes the probe-started rewrite with `text`.
+    #[doc(hidden)]
+    pub fn complete_ai_rewrite_for_probe(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_complete_rewrite_for_probe(text, window, cx);
     }
 
     /// The pinned notes, in pin order — for the probe that proves a full pin

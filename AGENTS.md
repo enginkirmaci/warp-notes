@@ -179,6 +179,29 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   else the page/list focus. `overlay_owns_screen` and `close_top_overlay`
   include the card. No recent-command list or visible mouse entry yet; the
   first set stays curated.
+- **The one-key AI rewrite is the only AI action, by decision.**
+  `src/ui/notes/ai.rs` owns it. It is selection-only (non-empty,
+  non-whitespace, ≤ 8 KiB), offered from the command palette and the open
+  note's row menu (no shortcut), and calls the shared
+  `warpui_kit_platform::ai_action` runner: protocol-4 `run-prompt`, workspace
+  `general`, `background: true`, no tools, no GUI. The kit appends the
+  no-tools suffix; the app sends only the selection (no note path, title,
+  store or whole note) and the selection/answer are never logged or toasted.
+  Capture the note path, editor revision, selection range and original text;
+  apply with `set_selected_range` + `insert` only while all of them are
+  unchanged and the note is not conflicted, else show the read-only fallback.
+  Undo is per-open-buffer (Ctrl+Z restores after autosave and the restored
+  text persists; the undo stack does not survive reload/tab switch/close).
+  The selection leaves the app to the configured Agent harness and persists
+  in Agent's durable run record; disclose that in the README when the policy
+  changes. Each terminal outcome writes one contentless tracing line (action
+  id, outcome, duration) to the existing log, and an immediate undo of an
+  applied rewrite adds one contentless `undone` line; no prompt, answer or
+  context.
+  The command is disabled with a reason when there is no selection,
+  the selection is too large, Agent is unavailable, or a rewrite is in flight.
+  `tests/notes_probe.rs`'s `ai_rewrite_probe` module exercises it against a
+  fake protocol-4 door in a scratch HOME (no real `~/.warp`).
 - **`[[` in the live editor completes note targets from the window's scope.**
   `src/ui/notes/link_completion.rs` owns the picker, the pure `link_context_at`
   shape, the code/comment guard and the create target. It is app-only: the
@@ -297,8 +320,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   window-activation observer (no second observer, no timer), and `publish` is
   skipped under `cx.is_test()` so no probe pops a real bubble. Settings →
   General's switch is the only knob.
-- Still deferred, by decision: note history, print, AI actions and
-  orphan-asset cleanup.
+- Still deferred, by decision: note history, print and orphan-asset cleanup.
 
 ## Do not
 

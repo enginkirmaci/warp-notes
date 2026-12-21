@@ -10,6 +10,7 @@ use gpui::{
 };
 use std::path::{Path, PathBuf};
 use warpui_kit_core::shell;
+use warpui_kit_core::tooltip::tooltip_text;
 
 use super::templates::TemplateMenu;
 use super::tree::ListScope;
@@ -179,6 +180,7 @@ impl NotesPage {
         self.create_menu = None;
         self.tab_menu = None;
         self.prompt = None;
+        self.refresh_ai_availability(cx);
         cx.notify();
     }
 
@@ -317,6 +319,10 @@ impl NotesPage {
         // flat list with no cursor and answers none of them, so its menu
         // prints no keycaps.
         let keycaps = self.list_scope == ListScope::All;
+        let (rewrite_ok, rewrite_reason) = match self.rewrite_selection_state(cx) {
+            Ok(()) => (true, ""),
+            Err(reason) => (false, reason),
+        };
         let card = warpui_kit_core::controls::popover_card()
             .id("notes-row-menu")
             .debug_selector(|| "notes-row-menu".into())
@@ -472,24 +478,45 @@ impl NotesPage {
             .when(
                 !is_folder && self.open_note.as_ref() == Some(&path),
                 |card| {
-                    card.child(menu_item(
-                        "notes-menu-copy-markdown",
-                        "Copy as Markdown",
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.row_menu = None;
-                            this.copy_open_note(false, cx);
-                        }),
-                    ))
-                    .child(menu_item(
-                        "notes-menu-copy-html",
-                        "Copy as HTML",
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.row_menu = None;
-                            this.copy_open_note(true, cx);
-                        }),
-                    ))
+                    let rewrite_row = if rewrite_ok {
+                        menu_item(
+                            "notes-menu-rewrite-selection",
+                            "Rewrite selection with Agent",
+                            None,
+                            cx.listener(|this, _, window, cx| {
+                                if this.rewrite_selection_state(cx).is_err() {
+                                    return;
+                                }
+                                this.row_menu = None;
+                                this.start_rewrite_selection(window, cx);
+                            }),
+                        )
+                    } else {
+                        disabled_menu_row(
+                            "notes-menu-rewrite-selection-disabled",
+                            "Rewrite selection with Agent",
+                            rewrite_reason,
+                        )
+                    };
+                    card.child(rewrite_row)
+                        .child(menu_item(
+                            "notes-menu-copy-markdown",
+                            "Copy as Markdown",
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.row_menu = None;
+                                this.copy_open_note(false, cx);
+                            }),
+                        ))
+                        .child(menu_item(
+                            "notes-menu-copy-html",
+                            "Copy as HTML",
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.row_menu = None;
+                                this.copy_open_note(true, cx);
+                            }),
+                        ))
                 },
             )
             .child(menu_item(
@@ -856,4 +883,25 @@ impl NotesPage {
             },
         )
     }
+}
+
+fn disabled_menu_row(
+    id: &'static str,
+    label: &'static str,
+    reason: &'static str,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::MenuItem)
+        .aria_label(format!("{label} — {reason}"))
+        .opacity(0.55)
+        .tooltip(tooltip_text(reason))
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .text_size(px(theme::font_body()))
+        .text_color(theme::text_muted())
+        .child(label)
+        .into_any_element()
 }

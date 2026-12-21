@@ -32,6 +32,7 @@ impl NotesPage {
                     .open_note
                     .is_some()
                     .then(|| self.render_editor_head(dirty, cx));
+                let ai_band = self.render_ai_rewrite_band(cx);
                 let body = div()
                     .id("notes-editor-body")
                     .debug_selector(|| "notes-editor-body".into())
@@ -77,6 +78,7 @@ impl NotesPage {
                             .flex_col()
                             .min_h_0()
                             .children(head)
+                            .when_some(ai_band, |column, band| column.child(band))
                             .child(motion::enter(body_key, body)),
                     );
                 if self.context_open {

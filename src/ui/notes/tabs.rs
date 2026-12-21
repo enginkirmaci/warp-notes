@@ -192,6 +192,7 @@ impl NotesPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_ai_rewrite(cx);
         self.saved_text = baseline;
         self.saved_meta = meta;
         self.conflict = conflict;
@@ -375,6 +376,7 @@ impl NotesPage {
     }
 
     pub(super) fn clear_active_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_ai_rewrite(cx);
         self.open_note = None;
         self.saved_text.clear();
         self.saved_meta = None;
@@ -601,6 +603,7 @@ impl NotesPage {
         if let Some(open) = self.open_note.clone()
             && open.starts_with(old)
         {
+            self.cancel_ai_rewrite(cx);
             let updated = rewrite_path(&open, old, new);
             self.open_note = Some(updated.clone());
             self.saved_meta = notes_core::note_meta(&updated);

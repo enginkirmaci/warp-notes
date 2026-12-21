@@ -24,6 +24,7 @@ use std::sync::Arc;
 use warpui_kit_core::{about, motion, pane_nav};
 use warpui_kit_markdown::{LiveEditorEvent, LiveEditorState};
 
+mod ai;
 mod commands;
 mod dialogs;
 mod editor;
@@ -491,6 +492,9 @@ pub struct NotesPage {
     /// Ctrl+Shift+P: the curated command palette, and whether it is showing
     /// the command list or the "New from template…" list.
     command_palette_open: bool,
+    /// The explicit "Rewrite selection with Agent" action: passive install
+    /// availability, at most one request, and a read-only fallback.
+    ai_rewrite: ai::RewriteState,
     command_input: Entity<InputState>,
     command_selected: usize,
     command_scroll: UniformListScrollHandle,
@@ -701,6 +705,7 @@ impl NotesPage {
                 LiveEditorEvent::OpenNote(target) => this.follow_link(target, window, cx),
                 LiveEditorEvent::Change => {
                     this.schedule_autosave(cx);
+                    this.observe_ai_undo(cx);
                     this.observe_link_completion(cx);
                     this.observe_slash_menu(cx);
                 }
@@ -924,6 +929,7 @@ impl NotesPage {
             recovery_confirm: None,
             trash_empty_armed: false,
             command_palette_open: false,
+            ai_rewrite: ai::RewriteState::default(),
             command_input,
             command_selected: 0,
             command_scroll: UniformListScrollHandle::default(),
@@ -1001,6 +1007,7 @@ impl NotesPage {
         // quitting or closing the window must not wait out the autosave
         // debounce: the buffers land on disk before the app goes away
         cx.on_app_quit(|this, cx| {
+            this.cancel_ai_rewrite(cx);
             this.flush_saves(cx);
             async {}
         })
@@ -1013,6 +1020,7 @@ impl NotesPage {
             // observer or a timer: the gate only needs "is the window away"
             this.window_focused = Some(window.is_window_active());
             if window.is_window_active() {
+                this.refresh_ai_availability(cx);
                 this.refresh_from_disk(window, cx);
             }
         })
@@ -1057,6 +1065,7 @@ impl NotesPage {
         })
         .detach();
         page.set_note_window_title(window);
+        page.refresh_ai_availability(cx);
         if page.shortcut_open {
             // the card owns the keys from the first frame, over whatever the
             // launch opened underneath

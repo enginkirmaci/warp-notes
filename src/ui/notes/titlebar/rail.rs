@@ -85,6 +85,9 @@ impl NotesPage {
         let switching = section != self.section;
         if section != Section::Notes {
             self.tab_menu = None;
+            if self.section == Section::Notes {
+                self.cancel_ai_rewrite(cx);
+            }
         }
         self.section = section;
         self.prefs.section = match section {

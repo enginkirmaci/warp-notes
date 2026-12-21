@@ -77,10 +77,22 @@ result approval before cleanup removes the task branches.
   the shortcut sheet, which lists the editor's own keys too.
 - **A command palette**: `Ctrl+Shift+P` opens a searchable list of the curated
   actions — new, template and daily notes, search, list and sort, outline,
-  duplicate, copy, Settings and the shortcut sheet — with each action's
-  shortcut beside it. Commands that need an open note stay out of the list
-  until one is open; "New from template…" turns the same card into the
-  template picker.
+  duplicate, copy, rewrite selection with Agent, Settings and the shortcut
+  sheet — with each action's shortcut beside it. Commands that need an open
+  note stay out of the list until one is open; a command that is present but
+  not currently usable (no selection, an oversized selection, Agent
+  unavailable, or a rewrite already running) stays visible dimmed with its
+  reason. "New from template…" turns the same card into the template picker.
+- **One-key AI rewrite for a selection**: select a passage, then run
+  **Rewrite selection with Agent** from the command palette or the open note's
+  action menu. It uses Warp Agent's headless runtime (no Agent window opens)
+  and applies the result as a single undoable edit; `Ctrl+Z` restores the
+  original while the note is open, and the normal autosave keeps the restored
+  text. If the note, selection or buffer changed while Agent was working, the
+  result is shown read-only with Copy/Dismiss instead of being applied. Only
+  the selected text (at most 8 KiB, no note path or whole note) is sent, and
+  it is persisted in Agent's durable run record; Warp Agent is the only AI
+  engine and there is no automatic or background AI.
 - **Link completion in the editor**: typing `[[` starts a small picker at the
   caret for the notes this window can link to. Typing narrows it; `Enter`,
   `Tab` or a click replaces the whole auto-paired link with `[[target]]` as

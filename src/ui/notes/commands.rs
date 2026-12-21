@@ -15,7 +15,7 @@ use std::rc::Rc;
 use warpui_kit_core::{field, list_nav, shell};
 
 use super::palette::{fuzzy_score_spans, marked_text};
-use super::{NotesPage, Section};
+use super::{NotesPage, NoticeKind, Section};
 
 /// Which list the command card is showing. "New from template…" swaps the
 /// first list for the store's templates without closing the keyboard card.
@@ -37,6 +37,7 @@ enum CommandId {
     DuplicateNote,
     CopyMarkdown,
     CopyHtml,
+    RewriteSelection,
     Settings,
     KeyboardShortcuts,
 }
@@ -102,6 +103,11 @@ const COMMANDS: &[CommandSpec] = &[
         keys: None,
     },
     CommandSpec {
+        id: CommandId::RewriteSelection,
+        label: "Rewrite selection with Agent",
+        keys: None,
+    },
+    CommandSpec {
         id: CommandId::Settings,
         label: "Settings",
         keys: Some("Ctrl+,"),
@@ -121,6 +127,8 @@ struct CommandRow {
     keys: Option<&'static str>,
     spans: Vec<Range<usize>>,
     action: CommandAction,
+    enabled: bool,
+    reason: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -144,7 +152,8 @@ fn command_available(id: CommandId, open_note: bool) -> bool {
         CommandId::OutlineAndLinks
         | CommandId::DuplicateNote
         | CommandId::CopyMarkdown
-        | CommandId::CopyHtml => open_note,
+        | CommandId::CopyHtml
+        | CommandId::RewriteSelection => open_note,
         _ => true,
     }
 }
@@ -155,6 +164,7 @@ impl NotesPage {
     /// it draws the surface it needs.
     pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_palette_open = true;
+        self.refresh_ai_availability(cx);
         self.command_mode = CommandPaletteMode::Commands;
         self.command_templates.clear();
         self.command_selected = 0;
@@ -228,9 +238,16 @@ impl NotesPage {
         match self.command_mode {
             CommandPaletteMode::Commands => {
                 for (index, spec) in COMMANDS.iter().enumerate() {
-                    if !command_available(spec.id, self.open_note.is_some()) {
+                    let (enabled, reason) = if spec.id == CommandId::RewriteSelection {
+                        match self.rewrite_selection_state(cx) {
+                            Ok(()) => (true, None),
+                            Err(reason) => (false, Some(reason)),
+                        }
+                    } else if command_available(spec.id, self.open_note.is_some()) {
+                        (true, None)
+                    } else {
                         continue;
-                    }
+                    };
                     let Some((score, spans)) = fuzzy_score_spans(&query, spec.label) else {
                         continue;
                     };
@@ -242,6 +259,8 @@ impl NotesPage {
                             keys: spec.keys,
                             spans,
                             action: CommandAction::Command(spec.id),
+                            enabled,
+                            reason,
                         },
                     ));
                 }
@@ -259,6 +278,8 @@ impl NotesPage {
                             keys: None,
                             spans,
                             action: CommandAction::Template(template.clone()),
+                            enabled: true,
+                            reason: None,
                         },
                     ));
                 }
@@ -266,6 +287,19 @@ impl NotesPage {
         }
         rows.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
         (rows.into_iter().map(|(_, _, row)| row).collect(), query)
+    }
+
+    /// The palette's current rows with their enabled state and disabled
+    /// reason, for headless probes.
+    pub(super) fn command_states_for_probe(
+        &self,
+        cx: &App,
+    ) -> Vec<(String, bool, Option<&'static str>)> {
+        self.command_rows(cx)
+            .0
+            .into_iter()
+            .map(|row| (row.label, row.enabled, row.reason))
+            .collect()
     }
 
     fn move_command_selection(&mut self, key: list_nav::ListKey, cx: &mut Context<Self>) {
@@ -292,6 +326,10 @@ impl NotesPage {
         let Some(row) = rows.get(index) else {
             return;
         };
+        if !row.enabled {
+            self.command_selected = index;
+            return;
+        }
         let action = row.action.clone();
         self.command_selected = index;
         match action {
@@ -362,6 +400,14 @@ impl NotesPage {
                 if self.open_note.is_some() {
                     self.copy_open_note(true, cx);
                 }
+            }
+            CommandId::RewriteSelection => {
+                self.ensure_notes_section(window, cx);
+                if let Err(reason) = self.rewrite_selection_state(cx) {
+                    self.notice(cx, NoticeKind::Error, reason);
+                    return;
+                }
+                self.start_rewrite_selection(window, cx);
             }
             CommandId::Settings => self.set_section(Section::Settings, window, cx),
             CommandId::KeyboardShortcuts => self.open_shortcuts(window, cx),
@@ -555,11 +601,21 @@ impl NotesPage {
             theme::text(),
         );
         let keys = row.keys;
+        let enabled = row.enabled;
+        let reason = row.reason;
+        let a11y_label = if enabled {
+            row.label.clone()
+        } else if let Some(reason) = reason {
+            format!("{} — {reason}", row.label)
+        } else {
+            row.label.clone()
+        };
         let mut element = div()
             .id(("command-row", index as u64))
             .debug_selector(move || format!("command-row-{index}"))
-            .a11y_menu_item(row.label.clone())
-            .cursor_pointer()
+            .a11y_menu_item(a11y_label)
+            .when(enabled, |row| row.cursor_pointer())
+            .when(!enabled, |row| row.opacity(0.55))
             .rounded(px(6.))
             .px_2()
             .h(px(command_row_height()))
@@ -568,13 +624,24 @@ impl NotesPage {
             .items_center()
             .gap_3()
             .when(selected, |row| row.bg(theme::raised()))
-            .hover(|row| row.bg(theme::raised()))
+            .when(enabled, |row| row.hover(|row| row.bg(theme::raised())))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.command_selected = index;
                 this.run_command_selected(window, cx);
             }))
             .child(div().min_w_0().flex_1().child(label));
-        if let Some(keys) = keys {
+        if !enabled {
+            if let Some(reason) = reason {
+                element = element.child(
+                    div()
+                        .debug_selector(move || format!("command-reason-{index}"))
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_faint())
+                        .child(reason),
+                );
+            }
+        } else if let Some(keys) = keys {
             element = element.child(
                 div()
                     .debug_selector(move || format!("command-key-{index}"))
@@ -595,7 +662,7 @@ mod tests {
     /// note says so in one place.
     #[test]
     fn command_specs_are_unique_and_note_commands_need_a_note() {
-        assert_eq!(COMMANDS.len(), 12);
+        assert_eq!(COMMANDS.len(), 13);
         let mut labels = std::collections::HashSet::new();
         let mut shortcuts = std::collections::HashSet::new();
         for spec in COMMANDS {
@@ -615,6 +682,7 @@ mod tests {
             CommandId::DuplicateNote,
             CommandId::CopyMarkdown,
             CommandId::CopyHtml,
+            CommandId::RewriteSelection,
         ];
         for spec in COMMANDS {
             assert_eq!(

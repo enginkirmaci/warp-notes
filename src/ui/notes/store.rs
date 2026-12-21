@@ -545,6 +545,7 @@ impl NotesPage {
             return;
         }
         self.flush_saves(cx);
+        self.cancel_ai_rewrite(cx);
         self.store_root = requested.clone();
         self.notes_scope = None;
         self.prefs.notes_scope = None;
