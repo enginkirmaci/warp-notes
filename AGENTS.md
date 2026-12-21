@@ -218,14 +218,18 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   line opens the catalog, the parser guard keeps code, frontmatter and table
   lines ordinary text, and the token stays in the note until accepted. Accept
   removes it and runs the kit op in one undo step (`apply_format_removing` for
-  formats, the kit insert for Table/Callout/Footnote); every row returns focus
-  to the editor. The menu is a non-focus popover with no scrim; its
+  formats, `insert_*_removing` for Table/Callout/Footnote) so Undo restores the
+  token with the caret after it; every row returns focus to the editor. The
+  token's typed end is remembered from the last text change: moving the caret
+  inside the token re-filters, resets the selection and still accepts the whole
+  typed token. The menu is a non-focus popover with no scrim; its
   Up/Down/Enter/Tab/Escape bindings are registered after link completion's and
   propagate when no menu has rows, and the two pickers never coexist. Escape
   suppresses that token until it is removed; the menu closes on blur, note
   switch/reload, overlay or leaving the token. Highlight and Footnote are also
-  Ekle-menu rows; Footnote numbering and the appended definition live in the
-  kit's `insert_footnote`, not here.
+  Ekle-menu rows; Footnote numbering (table-cell refs included), the appended
+  definition, the code/frontmatter insert guard and footnote click navigation
+  (reference ↔ definition label) live in the kit, not here.
 - **No new external crate for UI shapes.** Reuse the kit's field/menu/
   text-menu controls and the app's own overlay shell; the quick-open card, the
   command palette, the folder picker and the search results all share it.

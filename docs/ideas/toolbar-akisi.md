@@ -54,20 +54,23 @@ Sıra önemli: 1 olmadan 2 yanlış durum gösterir; 2 olmadan 3 keşfedilemez b
 
 - **Tablo varsayılanı:** 2 sütun × 2 satır + başlık; imleç ilk başlık hücresinde.
 - **Callout tonu:** `note`; kullanıcı `[!tip]` gibi bir başlıkla değiştirebilir.
-- **Kısayollar:** Yalnızca mevcut kısayollar gösterilir (Ctrl+B/I/K/L); yeni kısayol bu dilimin dışında.
+- **Kısayollar:** Yalnızca mevcut kısayollar gösterilir (Ctrl+B/I/K/L); yeni kısayol eklenmedi.
 - **Task göstergesi:** Task satırında buton "Task" (basılı); tamamlanma durumu notun içindeki kutuda kalır.
 - **Dolu satırda H1:** Satır dönüştürülür; ikinci basış geri alır.
+- **Dipnot atlama:** Referans tıklaması tanıma, tanım etiketi tıklaması son tıklanan referansa götürür; ayrı geri düğmesi yok.
+- **Tablo içi dipnot:** Tablo hücresindeki referanslar numaralandırmaya sayılır; Ekle→Footnote kod bloğu ve frontmatter içinde etkisizdir.
+- **Slash kabulü:** Insert komutlarında tek Undo token'ı seçili değil, imleci token sonrasında bırakarak geri getirir; token içinde imleç hareketi sorguyu günceller, seçimi başa alır ve kabul tüm yazılmış token'ı siler.
 
 ## İkinci Dilim — `/` Menüsü, Highlight, Dipnot
 
 İlk dilimde sonraya bırakılan üç kapı bu dilimde açıldı.
 
-- **Slash menüsü.** Yalnızca satır başında (sütun 0) `/` yazınca açılır; kod bloğu, frontmatter ve tablo satırlarında sıradan metindir. Yazılan `/sorgu` kabul edilene kadar notta kalır. Menü 18 komut sunar (H1–H3, listeler, alıntı, kod bloğu, ayraç, tablo, callout, dipnot, highlight ve satır içi biçimler). `↑↓` gezinir, `Enter`/`Tab` kabul eder, `Esc` o token'ı susturur; satıra tıklamak da kabul eder. Kabul, token'ı silip komutu tek geri alma adımında uygular; editör odağı taşınmaz ve scrim yoktur. `[[` bağlantı tamamlayıcısı ile aynı anda açılmaz.
+- **Slash menüsü.** Yalnızca satır başında (sütun 0) `/` yazınca açılır; kod bloğu, frontmatter ve tablo satırlarında sıradan metindir. Yazılan `/sorgu` kabul edilene kadar notta kalır. Menü 18 komut sunar (H1–H3, listeler, alıntı, kod bloğu, ayraç, tablo, callout, dipnot, highlight ve satır içi biçimler). `↑↓` gezinir, `Enter`/`Tab` kabul eder, `Esc` o token'ı susturur; satıra tıklamak da kabul eder. Kabul, token'ı silip komutu tek geri alma adımında uygular; insert komutlarında Undo token'ı imleç sonrasında geri getirir. Token içinde imleç hareketi sorguyu imlecin solundaki önekle günceller, seçimi başa alır ve kabul tüm yazılmış token'ı siler. Editör odağı taşınmaz ve scrim yoktur. `[[` bağlantı tamamlayıcısı ile aynı anda açılmaz.
 - **Highlight.** `Format::Highlight`, `==metin==` sarmasını mevcut satır içi biçim yoluyla uygular; parser ve çizim zaten destekliyordu. Slash ve Ekle menülerinde yer alır; toolbar'a yeni buton eklenmedi.
-- **Dipnot.** Seçim `[^N]` ile değiştirilir; N, belgedeki mevcut referans ve tanımların en küçük boş pozitif tam sayısıdır. Belge sonuna `[^N]: ` tanımı boş satırla ayrılarak eklenir; imleç gövdede referansın hemen ardında kalır. Tek geri alma adımıdır.
+- **Dipnot.** Seçim `[^N]` ile değiştirilir; N, belgedeki mevcut referans ve tanımların (tablo hücreleri dahil) en küçük boş pozitif tam sayısıdır. Belge sonuna `[^N]: ` tanımı boş satırla ayrılarak eklenir; imleç gövdede referansın hemen ardında kalır. Tek geri alma adımıdır. Referansa tıklamak eşleşen tanıma, tanım etiketine tıklamak son tıklanan referansa götürür. Ekle→Footnote kod bloğu/frontmatter içinde etkisiz kalır (slash menüsü zaten orada açılmaz).
 - **Ekle menüsü.** Tablo ve Callout'un yanına Highlight ve Footnote satırları eklendi.
 
-Bu dilimde bilinçli olarak yok: dipnot referansına tıklayıp tanıma atlama, highlight için ayrı toolbar butonu ve yeni kısayol seti.
+Bu dilimde bilinçli olarak yok: highlight için ayrı toolbar butonu ve yeni kısayol seti.
 
 ## Not Doing (and Why)
 
@@ -78,7 +81,4 @@ Bu dilimde bilinçli olarak yok: dipnot referansına tıklayıp tanıma atlama, 
 
 ## Open Questions
 
-- Dipnot referansına tıklayıp tanıma atlama istenir mi; yoksa ekleme ve çizim yeterli mi?
-- Tablo hücresindeki dipnot referansları numaralandırmaya sayılmalı mı? (Şu an sayılmıyor; parser onları referans olarak çiziyor.)
-- Etkin durum testinde kullanıcılar tamamlanmış task için ayrı "Done" durumu isterse gösterge gözden geçirilmeli.
-- Yeni kısayol seti (ör. Ctrl+Alt+1/2/3) suite genelinde çakışma analiziyle ayrı bir karar.
+Bu turdaki açık sorular yukarıdaki kararlarla kapandı; şimdilik açık soru yok.

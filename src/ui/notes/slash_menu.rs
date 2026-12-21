@@ -215,7 +215,13 @@ struct SlashContext {
 
 struct SlashMenuView {
     start: usize,
-    end: usize,
+    /// Where the card hangs: the editor caret right now.
+    caret: usize,
+    /// Where the typed token actually ends: the caret at the last text
+    /// change. A caret-only move inside the token narrows the filter query
+    /// without shortening the token, so acceptance still removes the whole
+    /// typed command.
+    token_end: usize,
     rows: Vec<SlashRow>,
 }
 
@@ -383,9 +389,11 @@ impl NotesPage {
         if self.slash_menu_suppressed == Some(context.start) {
             let changed = self.slash_menu_anchor.take().is_some()
                 || !self.slash_menu_query.is_empty()
-                || self.slash_menu_selected != 0;
+                || self.slash_menu_selected != 0
+                || self.slash_menu_typed_end.is_some();
             self.slash_menu_query.clear();
             self.slash_menu_selected = 0;
+            self.slash_menu_typed_end = None;
             if changed {
                 cx.notify();
             }
@@ -400,6 +408,9 @@ impl NotesPage {
         }
         // the slash context owns the caret from here: the link picker gives way
         self.cancel_link_completion(cx);
+        // a text change ends the token here; later caret-only moves must not
+        // extend the range an acceptance removes
+        self.slash_menu_typed_end = Some(caret);
         let changed =
             self.slash_menu_anchor != Some(context.start) || self.slash_menu_query != context.query;
         if changed {
@@ -417,11 +428,13 @@ impl NotesPage {
         let changed = self.slash_menu_anchor.is_some()
             || self.slash_menu_suppressed.is_some()
             || !self.slash_menu_query.is_empty()
-            || self.slash_menu_selected != 0;
+            || self.slash_menu_selected != 0
+            || self.slash_menu_typed_end.is_some();
         self.slash_menu_anchor = None;
         self.slash_menu_suppressed = None;
         self.slash_menu_query.clear();
         self.slash_menu_selected = 0;
+        self.slash_menu_typed_end = None;
         if changed {
             cx.notify();
         }
@@ -434,6 +447,7 @@ impl NotesPage {
         self.slash_menu_suppressed = None;
         self.slash_menu_query.clear();
         self.slash_menu_selected = 0;
+        self.slash_menu_typed_end = None;
         self.slash_menu_scroll
             .scroll_to_item(0, ScrollStrategy::Top);
     }
@@ -441,16 +455,19 @@ impl NotesPage {
     /// The rows the menu would draw right now. Pure over the cached state and
     /// the editor text: no parser pass, because the observer only records an
     /// anchor after the parser guard passed, and every text change runs the
-    /// observer before the next frame.
-    fn slash_menu_view(&self, cx: &App) -> Option<SlashMenuView> {
+    /// observer before the next frame. A caret-only move inside the token can
+    /// change the query without a text change: it re-filters and resets the
+    /// selection here, before any action handler can accept a stale row.
+    fn slash_menu_view(&mut self, cx: &mut Context<Self>) -> Option<SlashMenuView> {
         let anchor = self.slash_menu_anchor?;
         self.open_note.as_ref()?;
-        let editor = self.editor.read(cx);
-        if editor.read_only() {
-            return None;
-        }
-        let text = editor.value();
-        let caret = editor.selected_range().end;
+        let (text, caret) = {
+            let editor = self.editor.read(cx);
+            if editor.read_only() {
+                return None;
+            }
+            (editor.value(), editor.selected_range().end)
+        };
         let context = slash_context_at(&text, caret)?;
         if context.start != anchor {
             return None;
@@ -458,13 +475,21 @@ impl NotesPage {
         if self.slash_menu_suppressed == Some(anchor) || self.link_completion_anchor.is_some() {
             return None;
         }
+        if self.slash_menu_query != context.query {
+            self.slash_menu_query = context.query.clone();
+            self.slash_menu_selected = 0;
+            self.slash_menu_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        }
         let rows = slash_rows(&context.query);
         if rows.is_empty() {
             return None;
         }
         Some(SlashMenuView {
             start: context.start,
-            end: caret,
+            caret,
+            token_end: self.slash_menu_typed_end.unwrap_or(caret),
             rows,
         })
     }
@@ -515,6 +540,7 @@ impl NotesPage {
         self.slash_menu_suppressed = Some(start);
         self.slash_menu_query.clear();
         self.slash_menu_selected = 0;
+        self.slash_menu_typed_end = None;
         self.slash_menu_scroll
             .scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -544,26 +570,28 @@ impl NotesPage {
         };
         let action = row.entry.action;
         let start = view.start;
-        let end = view.end;
+        let end = view.token_end;
         // clear first, so the edit's Change event cannot see the old token as
         // a menu still to open
         self.clear_slash_menu();
         self.editor.update(cx, |editor, cx| {
+            // Even when acceptance starts with the caret moved inside the
+            // token, record the typed token's end as the pre-edit selection:
+            // Undo should restore the token with the caret after it in every
+            // path.
+            editor.set_selected_range(end..end, cx);
             match action {
                 SlashAction::Format(format) => {
                     editor.apply_format_removing(start..end, format, cx);
                 }
                 SlashAction::Table => {
-                    editor.set_selected_range(start..end, cx);
-                    editor.insert_table(cx);
+                    editor.insert_table_removing(start..end, cx);
                 }
                 SlashAction::Callout => {
-                    editor.set_selected_range(start..end, cx);
-                    editor.insert_callout(cx);
+                    editor.insert_callout_removing(start..end, cx);
                 }
                 SlashAction::Footnote => {
-                    editor.set_selected_range(start..end, cx);
-                    editor.insert_footnote(cx);
+                    editor.insert_footnote_removing(start..end, cx);
                 }
             }
             editor.focus(window, cx);
@@ -611,9 +639,7 @@ impl NotesPage {
             return None;
         }
         let view = self.slash_menu_view(cx)?;
-        let SlashMenuView {
-            end: caret, rows, ..
-        } = view;
+        let SlashMenuView { caret, rows, .. } = view;
         let count = rows.len();
         let selected = self.slash_menu_selected.min(count.saturating_sub(1));
         self.slash_menu_selected = selected;

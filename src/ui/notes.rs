@@ -310,6 +310,10 @@ pub struct NotesPage {
     slash_menu_suppressed: Option<usize>,
     slash_menu_query: String,
     slash_menu_selected: usize,
+    /// The caret at the last text change while the token was active. A
+    /// move-only caret change can narrow the filter query without shortening
+    /// the token; accepting still removes slash..typed_end.
+    slash_menu_typed_end: Option<usize>,
     /// The slash list's scroll handle: the catalog is longer than the card's
     /// row cap, so the selected row has to be kept in view.
     slash_menu_scroll: UniformListScrollHandle,
@@ -846,6 +850,7 @@ impl NotesPage {
             slash_menu_suppressed: None,
             slash_menu_query: String::new(),
             slash_menu_selected: 0,
+            slash_menu_typed_end: None,
             slash_menu_scroll: UniformListScrollHandle::default(),
             link_rewrite_generation: 0,
             rename_pending: None,

@@ -12796,3 +12796,287 @@ fn the_note_body_and_text_spread_across_the_detail_pane(cx: &mut TestAppContext)
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Accepting `/table` is one undo step, and its Undo restores the token with
+/// the caret collapsed after it (not with the token selected).
+#[gpui::test]
+fn slash_menu_table_undo_restores_a_caret_after_the_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-table-undo", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/table");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n|   |   |\n| --- | --- |\n|   |   |\n|   |   |",
+        "Enter inserts the table and removes the token"
+    );
+    assert_eq!(probe.selection(), 8..8);
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/table",
+        "one Undo restores the removed /table token"
+    );
+    assert_eq!(
+        probe.selection(),
+        12..12,
+        "Undo leaves a collapsed caret after the restored token, not the token selected"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Undo"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Accepting `/footnote` is one undo step, and its Undo restores the token
+/// with the caret collapsed after it.
+#[gpui::test]
+fn slash_menu_footnote_undo_restores_a_caret_after_the_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-footnote-undo", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/footnote");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n[^1]\n\n[^1]: ",
+        "Enter inserts the footnote reference and definition"
+    );
+    assert_eq!(probe.selection(), 10..10);
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/footnote",
+        "one Undo restores the removed /footnote token"
+    );
+    assert_eq!(
+        probe.selection(),
+        15..15,
+        "Undo leaves a collapsed caret after the restored token, not the token selected"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Undo"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Accepting `/callout` is one undo step, and its Undo restores the token
+/// with the caret collapsed after it.
+#[gpui::test]
+fn slash_menu_callout_undo_restores_a_caret_after_the_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-callout-undo", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/callout");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n> [!note]\n> ",
+        "Enter inserts the callout block and removes the token"
+    );
+    assert_eq!(
+        probe.selection(),
+        18..18,
+        "the caret lands on the callout's content line"
+    );
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/callout",
+        "one Undo restores the removed /callout token"
+    );
+    assert_eq!(
+        probe.selection(),
+        14..14,
+        "Undo leaves a collapsed caret after the restored token, not the token selected"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after Undo"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// A Footnote picked from the Ekle menu inside an unclosed code fence is
+/// inert: the kit guards code, so the note is untouched while the menu still
+/// closes and returns the keyboard to the editor.
+#[gpui::test]
+fn insert_menu_footnote_inside_a_code_fence_is_inert(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-insert-footnote-fence", "```\ncode");
+    probe.caret(8);
+    probe.click("fmt-insert");
+    assert!(probe.has("insert-menu"), "the Ekle menu opens");
+    assert!(
+        probe.has("insert-menu-footnote"),
+        "the Ekle menu lists Footnote"
+    );
+    probe.click("insert-menu-footnote");
+    assert_eq!(
+        probe.value(),
+        "```\ncode",
+        "Footnote inside a code fence leaves the note unchanged"
+    );
+    assert!(
+        !probe.value().contains("[^1]"),
+        "no footnote reference is inserted inside code"
+    );
+    assert!(
+        !probe.has("insert-menu"),
+        "the row click closes the Ekle menu"
+    );
+    assert!(
+        probe.editor_focused(),
+        "the editor gets the keyboard back after the inert Footnote"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Moving the caret inside the typed slash token changes the query back to
+/// empty: the selected row resets to the first match (H1 again), the menu
+/// stays open, and accepting removes the whole typed `/h` token.
+#[gpui::test]
+fn slash_menu_caret_move_resets_the_selection_and_keeps_the_token(cx: &mut TestAppContext) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-caret-reset", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/h");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h",
+        "the typed token stays in the note"
+    );
+    assert!(
+        probe.has("slash-menu"),
+        "typing /h opens the filtered slash menu"
+    );
+    probe.keys("down");
+    assert!(
+        probe.has("slash-menu"),
+        "Down moves the selected row without closing the menu"
+    );
+    probe.keys("left");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h",
+        "moving the caret leaves the token in the document"
+    );
+    assert_eq!(
+        probe.selection(),
+        7..7,
+        "Left puts the caret just after the slash"
+    );
+    assert!(
+        probe.has("slash-menu"),
+        "the menu stays open with the empty query after the caret move"
+    );
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "the query reset selects H1 and the whole /h token is removed"
+    );
+    assert_eq!(
+        probe.selection(),
+        8..8,
+        "the caret lands right after the accepted heading marker"
+    );
+    assert!(!probe.has("slash-menu"), "accepting closes the slash menu");
+    assert!(
+        probe.editor_focused(),
+        "the editor keeps the keyboard after accepting"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// Accepting an insert from a caret moved inside the typed token still records
+/// the token's end as the pre-edit selection, so Undo restores `/table` with a
+/// collapsed caret after it rather than at the moved caret.
+#[gpui::test]
+fn slash_menu_insert_undo_after_caret_move_inside_the_token_returns_its_end(
+    cx: &mut TestAppContext,
+) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-table-undo-inside", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/table");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("left left");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/table",
+        "moving the caret leaves the token in the note"
+    );
+    assert_eq!(
+        probe.selection(),
+        10..10,
+        "the caret sits inside the typed token"
+    );
+    assert!(
+        probe.has("slash-menu"),
+        "the narrowed query still matches Table"
+    );
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n|   |   |\n| --- | --- |\n|   |   |\n|   |   |",
+        "Enter accepts Table and removes the whole typed token"
+    );
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/table",
+        "one Undo restores the removed /table token"
+    );
+    assert_eq!(
+        probe.selection(),
+        12..12,
+        "Undo returns the caret to the typed token's end, not the moved caret"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
+
+/// The same pre-edit end rule holds for a format command accepted while the
+/// caret sits inside the token.
+#[gpui::test]
+fn slash_menu_format_undo_after_caret_move_inside_the_token_returns_its_end(
+    cx: &mut TestAppContext,
+) {
+    let mut probe = toolbar_probe(cx, "warpnotes-probe-slash-format-undo-inside", "alpha\n");
+    probe.caret(6);
+    probe.type_text("/h1");
+    assert!(probe.has("slash-menu"), "the slash menu opens");
+    probe.keys("left left");
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h1",
+        "moving the caret leaves the token in the note"
+    );
+    assert_eq!(
+        probe.selection(),
+        7..7,
+        "the caret sits inside the typed token"
+    );
+    assert!(
+        probe.has("slash-menu"),
+        "the menu stays open with the empty query"
+    );
+    probe.keys("enter");
+    assert_eq!(
+        probe.value(),
+        "alpha\n# ",
+        "the query reset chooses H1 and the whole /h1 token is removed"
+    );
+    probe.undo();
+    assert_eq!(
+        probe.value(),
+        "alpha\n/h1",
+        "one Undo restores the removed /h1 token"
+    );
+    assert_eq!(
+        probe.selection(),
+        9..9,
+        "Undo returns the caret to the typed token's end, not the moved caret"
+    );
+    let _ = std::fs::remove_dir_all(&probe.home);
+}
