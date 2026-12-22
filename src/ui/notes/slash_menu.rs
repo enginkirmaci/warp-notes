@@ -678,7 +678,7 @@ impl NotesPage {
             .top(y)
             .occlude()
             .w(width)
-            .rounded(px(10.))
+            .rounded(px(8.))
             .border_1()
             .border_color(theme::line_strong())
             .bg(theme::popup())
@@ -747,7 +747,7 @@ impl NotesPage {
             .items_center()
             .gap_3()
             .when(selected, |row| row.bg(theme::raised()))
-            .hover(|row| row.bg(theme::raised()))
+            .when(!selected, |row| row.hover(|s| s.bg(theme::HOVER)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.click_slash_menu_row(index, window, cx);
             }))

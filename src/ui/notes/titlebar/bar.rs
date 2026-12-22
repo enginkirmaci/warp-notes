@@ -1,4 +1,4 @@
-//! The window title and the painted title bar: the mark, the family link,
+//! The window title and the painted title bar: the mark, the family row,
 //! the scope chip, the search field's slot, the activity chip and the
 //! window controls.
 
@@ -7,7 +7,9 @@ use crate::ui::A11y;
 use crate::ui::icon;
 use gpui::Focusable;
 use gpui::prelude::*;
-use gpui::{Context, FontWeight, MouseButton, Window, WindowControlArea, canvas, div, px};
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, Role, Window, WindowControlArea, canvas, div, px,
+};
 use warpui_kit_core::{about, motion, shell};
 
 use super::super::{NotesPage, Section};
@@ -27,6 +29,38 @@ pub(crate) struct RunningJob {
 }
 
 pub(in crate::ui::notes) const SHOW_TOOLTIPS: bool = true;
+
+/// A history verb with a disabled shape that neither hovers nor clicks.
+fn history_button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    if enabled {
+        return crate::ui::window_button(id, icon_path, label, SHOW_TOOLTIPS, on_click)
+            .into_any_element();
+    }
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .w(px(36.))
+        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(0.45)
+        .child(icon(
+            icon_path,
+            px(theme::icon_medium()),
+            theme::text_muted(),
+        ))
+        .into_any_element()
+}
 
 impl NotesPage {
     pub(in crate::ui::notes) fn set_note_window_title(&self, window: &mut Window) {
@@ -215,32 +249,18 @@ impl NotesPage {
                                 px(theme::icon_large()),
                                 theme::accent_ink(),
                             ))
-                            .child(shell::wordmark(about::AppId::Notes)),
+                            // A repository-scoped bar also carries the scope
+                            // chip, the up verb and the family row. The mark
+                            // stays; the wordmark yields its width so none of
+                            // those controls slides under the centred search.
+                            .when(self.notes_scope.is_none(), |row| {
+                                row.child(shell::wordmark(about::AppId::Notes))
+                            }),
                     )
                     .child(shell::bar_separator())
-                    // the family: the sibling apps this window can open, right
-                    // after its own mark and name
-                    .child(
-                        shell::app_links().child(
-                            shell::app_link(
-                                "notes-launch-station",
-                                about::AppId::Station,
-                                "Open Warp Station",
-                            )
-                            .on_click(|_, _, _| {
-                                // the suite's app registry is the one source of
-                                // truth for siblings; the kit asks the bundled
-                                // helper to repair a missing entry once
-                                if let Err(err) = warpui_kit_platform::sibling::open("warp-station")
-                                {
-                                    tracing::warn!("could not launch warp-station: {err}");
-                                }
-                            })
-                            .when(SHOW_TOOLTIPS, |d| {
-                                d.tooltip(crate::ui::tooltip_text("Open Warp Station"))
-                            }),
-                        ),
-                    )
+                    // the family: the shared titlebar row, right after the
+                    // app's own mark and name
+                    .child(shell::family_links(about::AppId::Notes, SHOW_TOOLTIPS))
                     .when_some(self.notes_scope.clone(), |row, repo| {
                         row.child(
                             div()
@@ -323,7 +343,7 @@ impl NotesPage {
                         .child(warpui_kit_core::field::input(&self.search).cleanable(true))
                         // Shift names the chord that also works with the
                         // caret in a note; the plain one is InsertLink there
-                        .child(warpui_kit_core::field::kbd("Ctrl Shift K"))
+                        .child(warpui_kit_core::field::kbd("Ctrl+Shift+K"))
                         // the results hang under the field, so the keyboard
                         // belongs to the search while it has text
                         .on_key_down(cx.listener(
@@ -418,26 +438,20 @@ impl NotesPage {
                     .when(self.section == Section::Notes, |row| {
                         let can_back = self.history_index > 0;
                         let can_forward = self.history_index + 1 < self.history.len();
-                        row.child(
-                            crate::ui::window_button(
-                                "notes-back",
-                                "icons/icon-arrow-left.svg",
-                                "Back",
-                                SHOW_TOOLTIPS,
-                                cx.listener(|this, _, window, cx| this.go_history(-1, window, cx)),
-                            )
-                            .when(!can_back, |button| button.opacity(0.45).cursor_default()),
-                        )
-                        .child(
-                            crate::ui::window_button(
-                                "notes-forward",
-                                "icons/icon-arrow-right.svg",
-                                "Forward",
-                                SHOW_TOOLTIPS,
-                                cx.listener(|this, _, window, cx| this.go_history(1, window, cx)),
-                            )
-                            .when(!can_forward, |button| button.opacity(0.45).cursor_default()),
-                        )
+                        row.child(history_button(
+                            "notes-back",
+                            "icons/icon-arrow-left.svg",
+                            "Back",
+                            can_back,
+                            cx.listener(|this, _, window, cx| this.go_history(-1, window, cx)),
+                        ))
+                        .child(history_button(
+                            "notes-forward",
+                            "icons/icon-arrow-right.svg",
+                            "Forward",
+                            can_forward,
+                            cx.listener(|this, _, window, cx| this.go_history(1, window, cx)),
+                        ))
                         .child(crate::ui::window_button(
                             "notes-context-toggle",
                             if self.context_open {

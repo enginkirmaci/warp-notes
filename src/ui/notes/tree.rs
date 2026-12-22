@@ -734,7 +734,13 @@ impl NotesPage {
             .min_w_0()
             // the row reads as armed only while it owns the keys: a permanent
             // ring would claim a focus the tree has
-            .when(armed, |row| row.rounded(px(6.)).p_1().bg(theme::panel()))
+            .rounded(px(6.))
+            .p_1()
+            .when(armed, |row| {
+                row.bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
             .child(
                 div()
                     .id("notes-tag-chip-all")

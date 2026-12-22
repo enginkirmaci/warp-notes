@@ -1042,7 +1042,7 @@ impl NotesPage {
                         .bg(theme::accent_soft())
                         .text_color(theme::accent_ink())
                 })
-                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                .hover(|s| s.bg(theme::raised()))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.apply_format(format, window, cx)),
                 );
@@ -1070,7 +1070,7 @@ impl NotesPage {
                 .justify_center()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                .hover(|s| s.bg(theme::raised()))
                 .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
                     this.open_insert_menu(event.position(), window, cx);
                     cx.stop_propagation();

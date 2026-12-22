@@ -533,13 +533,13 @@ impl NotesPage {
                         .debug_selector(|| "search-scope-chip".into())
                         .a11y_button("Search scope")
                         .cursor_pointer()
-                        .rounded(px(4.))
+                        .rounded(px(6.))
                         .px_1p5()
                         .py_0p5()
                         .bg(theme::raised())
-                        .text_size(px(theme::font_micro()))
+                        .text_size(px(theme::font_row_meta()))
                         .text_color(theme::text_muted())
-                        .hover(|chip| chip.bg(theme::accent_soft()))
+                        .hover(|chip| chip.bg(theme::HOVER))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_search_scope(window, cx);
                         }))
@@ -552,9 +552,17 @@ impl NotesPage {
                         .child(if self.search_running {
                             "Searching…".to_string()
                         } else if self.search_capped {
-                            format!("{} hit(s) · {CAPPED_SEARCH_WORD}", hits.len())
+                            format!(
+                                "{} {} · {CAPPED_SEARCH_WORD}",
+                                hits.len(),
+                                if hits.len() == 1 { "hit" } else { "hits" }
+                            )
                         } else {
-                            format!("{} hit(s)", hits.len())
+                            format!(
+                                "{} {}",
+                                hits.len(),
+                                if hits.len() == 1 { "hit" } else { "hits" }
+                            )
                         }),
                 ),
         );
