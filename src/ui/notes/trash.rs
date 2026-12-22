@@ -441,22 +441,13 @@ impl NotesPage {
             );
         }
 
-        let card = div()
+        let card = shell::dialog_card()
             .id("notes-trash-dialog")
             .debug_selector(|| "notes-trash-dialog".into())
             .role(gpui::Role::Dialog)
             .track_focus(&self.trash_focus)
             .occlude()
             .w(px(theme::TRASH_WIDTH))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme::line_strong())
-            .bg(theme::popup())
-            .shadow_lg()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
             // A press anywhere in the card but on the Empty control disarms the
             // confirmation: the row you were about to act on is the one you
             // pressed, so the arm belongs to the button, not the dialog.
@@ -476,15 +467,14 @@ impl NotesPage {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(shell::dialog_header_element(
                 div()
+                    .flex_1()
                     .flex()
-                    .flex_row()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
-                            .flex_1()
                             .text_size(px(theme::font_brand()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
@@ -494,118 +484,97 @@ impl NotesPage {
                         div()
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
-                            .child(format!("{count} item(s)")),
+                            .child(format!("{count} item{}", if count == 1 { "" } else { "s" })),
                     ),
-            )
+                warpui_kit_core::controls::quiet_close("trash-close-btn", "Close Trash")
+                    .debug_selector(|| "trash-close".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_trash_dialog(window, cx);
+                    })),
+            ))
             .child(
                 div()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child("Deleted notes stay here for 30 days, then they are purged."),
-            )
-            .child(list)
-            .when(self.trash_empty_armed, |card| {
-                // the arm is an instruction, not just a color: the line under
-                // the list says how to get out of it
-                card.child(
-                    div()
-                        .id("trash-empty-hint")
-                        .debug_selector(|| "trash-empty-hint".into())
-                        .text_size(px(theme::font_meta()))
-                        .text_color(theme::DANGER)
-                        .child(format!(
-                            "Press “{}” to confirm. Escape or a press elsewhere cancels.",
-                            empty_trash_label(count),
-                        )),
-                )
-            })
-            .child(
-                div()
+                    .px_4()
+                    .py_3()
                     .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
-                            .id("trash-empty")
-                            // the armed state draws a different control, so a
-                            // probe (and a screenshot diff) can tell them apart
-                            .debug_selector(move || {
-                                if armed {
-                                    "trash-empty-confirm".into()
-                                } else {
-                                    "trash-empty".into()
-                                }
-                            })
-                            .a11y_button(if armed {
-                                empty_trash_label(count)
-                            } else {
-                                "Empty Trash".to_string()
-                            })
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .text_size(px(theme::font_control()))
-                            .text_color(theme::DANGER)
-                            // the same tint and height as before; the armed
-                            // control fills with it so the second press reads
-                            // as the dangerous one, not as a hover
-                            .when(armed, |button| {
-                                button
-                                    .bg(theme::tint(theme::DANGER))
-                                    .border_1()
-                                    .border_color(theme::DANGER)
-                                    .font_weight(FontWeight::MEDIUM)
-                            })
-                            .hover(|style| style.bg(theme::tint(theme::DANGER)))
-                            // the press on this control is the arm, not "a
-                            // press elsewhere": keep it from disarming itself
-                            // on the way to the card's own handler
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.press_empty_trash(window, cx);
-                            }))
-                            .child(if armed {
-                                empty_trash_label(count)
-                            } else {
-                                "Empty Trash".to_string()
-                            }),
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child("Deleted notes stay here for 30 days, then they are purged."),
                     )
-                    .child(
-                        div()
-                            .id("trash-close")
-                            .debug_selector(|| "trash-close".into())
-                            .a11y_button("Close Trash")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .bg(theme::accent())
-                            .text_color(theme::on_accent())
-                            .text_size(px(theme::font_control()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|style| style.opacity(0.9))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_trash_dialog(window, cx);
-                            }))
-                            .child("Close"),
-                    ),
-            );
-        div()
+                    .child(list)
+                    .when(self.trash_empty_armed, |body| {
+                        // the arm is an instruction, not just a color: the line
+                        // under the list says how to get out of it
+                        body.child(
+                            div()
+                                .id("trash-empty-hint")
+                                .debug_selector(|| "trash-empty-hint".into())
+                                .text_size(px(theme::font_meta()))
+                                .text_color(theme::DANGER)
+                                .child(format!(
+                                    "Press “{}” to confirm. Escape or a press elsewhere cancels.",
+                                    empty_trash_label(count),
+                                )),
+                        )
+                    }),
+            )
+            .child(shell::dialog_footer(
+                div().flex().flex_row().gap_2().child(
+                    div()
+                        .id("trash-empty")
+                        // the armed state draws a different control, so a
+                        // probe (and a screenshot diff) can tell them apart
+                        .debug_selector(move || {
+                            if armed {
+                                "trash-empty-confirm".into()
+                            } else {
+                                "trash-empty".into()
+                            }
+                        })
+                        .a11y_button(if armed {
+                            empty_trash_label(count)
+                        } else {
+                            "Empty Trash".to_string()
+                        })
+                        .cursor_pointer()
+                        .rounded(px(6.))
+                        .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .text_size(px(theme::font_control()))
+                        .text_color(theme::DANGER)
+                        // the same tint and height as before; the armed
+                        // control fills with it so the second press reads
+                        // as the dangerous one, not as a hover
+                        .when(armed, |button| {
+                            button
+                                .bg(theme::tint(theme::DANGER))
+                                .border_1()
+                                .border_color(theme::DANGER)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .hover(|style| style.bg(theme::tint(theme::DANGER)))
+                        // the press on this control is the arm, not "a
+                        // press elsewhere": keep it from disarming itself
+                        // on the way to the card's own handler
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.press_empty_trash(window, cx);
+                        }))
+                        .child(if armed {
+                            empty_trash_label(count)
+                        } else {
+                            "Empty Trash".to_string()
+                        }),
+                ),
+            ));
+        shell::dialog_scrim()
             .id("notes-trash-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

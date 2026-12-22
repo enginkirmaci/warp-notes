@@ -5823,8 +5823,8 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
     for (row, key) in [
         ("notes-menu-open", "menu-key-Enter"),
         ("notes-menu-rename", "menu-key-F2"),
-        ("notes-menu-duplicate", "menu-key-Ctrl D"),
-        ("notes-menu-trash", "menu-key-Del"),
+        ("notes-menu-duplicate", "menu-key-Ctrl+D"),
+        ("notes-menu-trash", "menu-key-Delete"),
     ] {
         let row_bounds = bounds(cx, row).unwrap_or_else(|| panic!("{row} missing from the frame"));
         let key_bounds = bounds(cx, key).unwrap_or_else(|| panic!("{key} missing from the frame"));
@@ -5868,8 +5868,8 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
     for key in [
         "menu-key-Enter",
         "menu-key-F2",
-        "menu-key-Ctrl D",
-        "menu-key-Del",
+        "menu-key-Ctrl+D",
+        "menu-key-Delete",
     ] {
         assert!(
             bounds(cx, key).is_none(),
@@ -6128,7 +6128,7 @@ fn the_tab_menu_opens_on_a_right_click_and_closes_a_tab(cx: &mut TestAppContext)
         assert!(bounds(cx, row).is_some(), "{row} is in the tab menu");
     }
     let row = bounds(cx, "notes-tab-menu-close").expect("the Close row");
-    let key = bounds(cx, "menu-key-Ctrl W").expect("Close carries its keycap");
+    let key = bounds(cx, "menu-key-Ctrl+W").expect("Close carries its keycap");
     let row_right = row.origin.x + row.size.width;
     let key_right = key.origin.x + key.size.width;
     assert!(

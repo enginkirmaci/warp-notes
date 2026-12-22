@@ -416,20 +416,28 @@ impl NotesPage {
                     .justify_end()
                     .gap_1()
                     .when(self.section == Section::Notes, |row| {
-                        row.child(crate::ui::window_button(
-                            "notes-back",
-                            "icons/icon-arrow-left.svg",
-                            "Back",
-                            SHOW_TOOLTIPS,
-                            cx.listener(|this, _, window, cx| this.go_history(-1, window, cx)),
-                        ))
-                        .child(crate::ui::window_button(
-                            "notes-forward",
-                            "icons/icon-arrow-right.svg",
-                            "Forward",
-                            SHOW_TOOLTIPS,
-                            cx.listener(|this, _, window, cx| this.go_history(1, window, cx)),
-                        ))
+                        let can_back = self.history_index > 0;
+                        let can_forward = self.history_index + 1 < self.history.len();
+                        row.child(
+                            crate::ui::window_button(
+                                "notes-back",
+                                "icons/icon-arrow-left.svg",
+                                "Back",
+                                SHOW_TOOLTIPS,
+                                cx.listener(|this, _, window, cx| this.go_history(-1, window, cx)),
+                            )
+                            .when(!can_back, |button| button.opacity(0.45).cursor_default()),
+                        )
+                        .child(
+                            crate::ui::window_button(
+                                "notes-forward",
+                                "icons/icon-arrow-right.svg",
+                                "Forward",
+                                SHOW_TOOLTIPS,
+                                cx.listener(|this, _, window, cx| this.go_history(1, window, cx)),
+                            )
+                            .when(!can_forward, |button| button.opacity(0.45).cursor_default()),
+                        )
                         .child(crate::ui::window_button(
                             "notes-context-toggle",
                             if self.context_open {
@@ -486,7 +494,7 @@ impl NotesPage {
                                 .gap(px(7.))
                                 .text_size(px(theme::font_meta()))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::accent_ink())
+                                .text_color(theme::BEHIND)
                                 .whitespace_nowrap()
                                 .hover(|s| s.bg(theme::raised()))
                                 .when(SHOW_TOOLTIPS, |chip| {
@@ -501,7 +509,7 @@ impl NotesPage {
                                     "activity-spinner",
                                     "icons/icon-spinner.svg",
                                     px(theme::icon_tiny()),
-                                    theme::accent_ink(),
+                                    theme::BEHIND,
                                 ))
                                 .child(label),
                         )

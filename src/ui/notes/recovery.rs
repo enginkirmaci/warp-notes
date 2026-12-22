@@ -460,22 +460,13 @@ impl NotesPage {
                 )
         });
 
-        let card = div()
+        let card = shell::dialog_card()
             .id("notes-recovery-dialog")
             .debug_selector(|| "notes-recovery-dialog".into())
             .role(gpui::Role::Dialog)
             .track_focus(&self.recovery_focus)
             .occlude()
             .w(px(theme::TRASH_WIDTH))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme::line_strong())
-            .bg(theme::popup())
-            .shadow_lg()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
@@ -483,15 +474,14 @@ impl NotesPage {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(shell::dialog_header_element(
                 div()
+                    .flex_1()
                     .flex()
-                    .flex_row()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
-                            .flex_1()
                             .text_size(px(theme::font_brand()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
@@ -501,50 +491,37 @@ impl NotesPage {
                         div()
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
-                            .child(format!("{count} item(s)")),
+                            .child(format!("{count} item{}", if count == 1 { "" } else { "s" })),
                     ),
-            )
+                warpui_kit_core::controls::quiet_close(
+                    "recovery-close-btn",
+                    "Close Recovered buffers",
+                )
+                .debug_selector(|| "recovery-close".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_recovery_card(window, cx);
+                })),
+            ))
             .child(
                 div()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child("A conflicted note's text waits here for 30 days, then it is purged."),
-            )
-            .child(list)
-            .when_some(preview, |card, preview| card.child(preview))
-            .child(
-                div().flex().flex_row().justify_end().gap_2().child(
-                    div()
-                        .id("recovery-close")
-                        .debug_selector(|| "recovery-close".into())
-                        .a11y_button("Close Recovered buffers")
-                        .cursor_pointer()
-                        .rounded(px(6.))
-                        .h(px(theme::scaled(shell::CONTROL_HEIGHT)))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .bg(theme::accent())
-                        .text_color(theme::on_accent())
-                        .text_size(px(theme::font_control()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .hover(|style| style.opacity(0.9))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_recovery_card(window, cx);
-                        }))
-                        .child("Close"),
-                ),
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child(
+                                "A conflicted note's text waits here for 30 days, then it is purged.",
+                            ),
+                    )
+                    .child(list)
+                    .when_some(preview, |body, preview| body.child(preview)),
             );
-        div()
+        shell::dialog_scrim()
             .id("notes-recovery-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

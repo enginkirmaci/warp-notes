@@ -12,8 +12,7 @@ use gpui::{App, ClipboardItem, Context, Entity, SharedString, Window, div, px};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
-use warpui_kit_core::icon;
-use warpui_kit_core::shell;
+use warpui_kit_core::{motion, shell};
 use warpui_kit_markdown::LiveEditorState;
 use warpui_kit_platform::ai_action::{
     self, ActionDescriptor, ActionEffect, Availability, CancelToken, ContextRef, InlineAnswer,
@@ -358,7 +357,8 @@ impl NotesPage {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(icon(
+                    .child(motion::spinner(
+                        "notes-ai-spinner",
                         "icons/icon-spinner.svg",
                         px(theme::icon_tiny()),
                         theme::text_muted(),

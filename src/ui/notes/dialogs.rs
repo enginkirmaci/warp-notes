@@ -371,7 +371,7 @@ impl NotesPage {
                 card.child(menu_item(
                     "notes-menu-duplicate",
                     "Duplicate",
-                    keycaps.then_some("Ctrl D"),
+                    keycaps.then_some("Ctrl+D"),
                     cx.listener({
                         let path = path.clone();
                         move |this, _, window, cx| {
@@ -530,7 +530,7 @@ impl NotesPage {
             .child(menu_item_danger(
                 "notes-menu-trash",
                 "Move to Trash",
-                keycaps.then_some("Del"),
+                keycaps.then_some("Delete"),
                 cx.listener({
                     let path = path.clone();
                     move |this, _, window, cx| {
@@ -592,7 +592,7 @@ impl NotesPage {
             .child(menu_item(
                 "notes-tab-menu-close",
                 "Close",
-                Some("Ctrl W"),
+                Some("Ctrl+W"),
                 cx.listener(move |this, _, window, cx| {
                     this.tab_menu = None;
                     this.close_tab(index, window, cx);
@@ -659,21 +659,12 @@ impl NotesPage {
             PromptKind::Rename => "The name becomes the file name. Notes keep their .md extension.",
             PromptKind::NewFolder => "The folder is created under the selected folder.",
         };
-        let card = div()
+        let card = shell::dialog_card()
             .id("notes-prompt-card")
             .debug_selector(|| "notes-prompt-card".into())
             .role(gpui::Role::Dialog)
             .occlude()
             .w(px(theme::PROMPT_WIDTH))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme::line_strong())
-            .bg(theme::popup())
-            .shadow_lg()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" {
@@ -686,32 +677,41 @@ impl NotesPage {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .text_size(px(theme::font_brand()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(kind.title()),
-            )
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child(hint),
-            )
-            .child(warpui_kit_core::field::text(
-                "notes-prompt-input",
-                &self.prompt_input,
-                window,
-                cx,
+            .child(shell::dialog_header(
+                kind.title(),
+                warpui_kit_core::controls::quiet_close("notes-prompt-close-btn", "Close prompt")
+                    .debug_selector(|| "notes-prompt-close".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.prompt = None;
+                        this.restore_focus(window, cx);
+                        cx.notify();
+                    })),
             ))
             .child(
                 div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child(hint),
+                    )
+                    .child(warpui_kit_core::field::text(
+                        "notes-prompt-input",
+                        &self.prompt_input,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(shell::dialog_footer(
+                div()
                     .flex()
                     .flex_row()
-                    .justify_end()
                     .gap_2()
-                    .pt_1()
                     .child(
                         div()
                             .id("notes-prompt-cancel")
@@ -724,7 +724,11 @@ impl NotesPage {
                             .flex()
                             .items_center()
                             .text_size(px(theme::font_control()))
-                            .text_color(theme::text_muted())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .border_1()
+                            .border_color(theme::line_strong())
+                            .bg(theme::panel())
                             .hover(|style| style.bg(theme::raised()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.prompt = None;
@@ -754,17 +758,9 @@ impl NotesPage {
                             }))
                             .child(kind.confirm()),
                     ),
-            );
-        div()
+            ));
+        shell::dialog_scrim()
             .id("notes-prompt-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

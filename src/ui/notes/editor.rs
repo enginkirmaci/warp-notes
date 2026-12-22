@@ -791,7 +791,8 @@ impl NotesPage {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_4()
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .pt_2()
             .pb_2()
             .border_b_1()
             .border_color(theme::border_light())
@@ -1256,7 +1257,7 @@ impl NotesPage {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap_1p5()
                 .child(icon(
                     "icons/icon-note.svg",
                     px(theme::EMPTY_MARK_ICON),
@@ -1265,13 +1266,14 @@ impl NotesPage {
                 .child(
                     div()
                         .text_size(px(theme::font_heading()))
-                        .text_color(theme::text_muted())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
                         .child("No note open"),
                 )
                 .child(
                     div()
-                        .text_size(px(theme::font_body()))
-                        .text_color(theme::text_faint())
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
                         .child("Pick one from the tree, or start a new note."),
                 )
                 .when(can_create, |column| {

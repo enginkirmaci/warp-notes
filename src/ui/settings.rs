@@ -243,7 +243,10 @@ impl NotesPage {
         kit::row_with_desc(
             "settings-row-Trash",
             "Trash",
-            format!("{count} item(s). Deleted notes stay here for 30 days."),
+            format!(
+                "{count} item{}. Deleted notes stay here for 30 days.",
+                if count == 1 { "" } else { "s" }
+            ),
             div()
                 .id("settings-trash-open")
                 .debug_selector(|| "settings-trash-open".into())
@@ -254,10 +257,13 @@ impl NotesPage {
                 .px_3()
                 .flex()
                 .items_center()
-                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::line_strong())
+                .bg(theme::panel())
                 .text_size(px(theme::font_control()))
-                .text_color(theme::text_dim())
-                .hover(|style| style.bg(theme::accent_soft()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .hover(|style| style.bg(theme::raised()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_trash_dialog(window, cx);
                 }))
@@ -274,7 +280,10 @@ impl NotesPage {
         kit::row_with_desc(
             "settings-row-Recovered buffers",
             "Recovered buffers",
-            format!("{count} parked item(s). A conflicted note's text waits here for 30 days."),
+            format!(
+                "{count} parked item{}. A conflicted note's text waits here for 30 days.",
+                if count == 1 { "" } else { "s" }
+            ),
             div()
                 .id("settings-recovery-open")
                 .debug_selector(|| "settings-recovery-open".into())
@@ -285,10 +294,13 @@ impl NotesPage {
                 .px_3()
                 .flex()
                 .items_center()
-                .bg(theme::raised())
+                .border_1()
+                .border_color(theme::line_strong())
+                .bg(theme::panel())
                 .text_size(px(theme::font_control()))
-                .text_color(theme::text_dim())
-                .hover(|style| style.bg(theme::accent_soft()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .hover(|style| style.bg(theme::raised()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_recovery_card(window, cx);
                 }))

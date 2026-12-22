@@ -514,7 +514,7 @@ impl NotesPage {
                                 }))
                                 .child(icon(
                                     "icons/icon-chevron-down.svg",
-                                    px(theme::icon_tiny()),
+                                    px(theme::icon_small()),
                                     theme::text_muted(),
                                 )),
                         )
@@ -734,7 +734,7 @@ impl NotesPage {
             .min_w_0()
             // the row reads as armed only while it owns the keys: a permanent
             // ring would claim a focus the tree has
-            .when(armed, |row| row.rounded(px(4.)).p_1().bg(theme::panel()))
+            .when(armed, |row| row.rounded(px(6.)).p_1().bg(theme::panel()))
             .child(
                 div()
                     .id("notes-tag-chip-all")
@@ -743,7 +743,7 @@ impl NotesPage {
                     // one-of-these choice it is
                     .a11y_toggle("All tags", selected.is_none())
                     .cursor_pointer()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .px_1p5()
                     .py_0p5()
                     .when(selected.is_none(), |chip| {
@@ -757,8 +757,10 @@ impl NotesPage {
                     .when(armed && cursor.is_none(), |chip| {
                         chip.border_1().border_color(theme::accent())
                     })
-                    .hover(|chip| chip.bg(theme::accent_soft()))
-                    .text_size(px(theme::font_micro()))
+                    .when(selected.is_some(), |chip| {
+                        chip.hover(|s| s.bg(theme::HOVER))
+                    })
+                    .text_size(px(theme::font_row_meta()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_tag_filter(None, cx);
                     }))
@@ -774,7 +776,7 @@ impl NotesPage {
                     .debug_selector(move || selector.clone())
                     .a11y_toggle(format!("#{tag} ({count})"), picked)
                     .cursor_pointer()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .px_1p5()
                     .py_0p5()
                     .when(picked, |chip| {
@@ -786,8 +788,8 @@ impl NotesPage {
                     .when(armed && cursor.as_deref() == Some(tag.as_str()), |chip| {
                         chip.border_1().border_color(theme::accent())
                     })
-                    .hover(|chip| chip.bg(theme::accent_soft()))
-                    .text_size(px(theme::font_micro()))
+                    .when(!picked, |chip| chip.hover(|s| s.bg(theme::HOVER)))
+                    .text_size(px(theme::font_row_meta()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // picking the chip that is already on clears the filter
                         let next = if this.tag_filter == click_tag {
@@ -1686,8 +1688,11 @@ impl NotesPage {
                         .a11y_button("Unpin note")
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .rounded(px(4.))
-                        .p_0p5()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .hover(|s| s.bg(theme::panel()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1719,8 +1724,11 @@ impl NotesPage {
             .cursor_pointer()
             .flex_shrink_0()
             .ml_1()
+            .size(px(24.))
             .rounded(px(6.))
-            .p_0p5()
+            .flex()
+            .items_center()
+            .justify_center()
             .opacity(0.55)
             .hover(|style| style.bg(theme::raised()).opacity(1.))
             // Mouse opens on the press, as the row menu always has; the click

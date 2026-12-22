@@ -540,12 +540,12 @@ impl NotesPage {
             .top(y)
             .occlude()
             .w(width)
-            .rounded(px(10.))
+            .rounded(px(8.))
             .border_1()
             .border_color(theme::line_strong())
             .bg(theme::popup())
             .shadow_lg()
-            .p_2()
+            .p_1()
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -650,7 +650,7 @@ fn render_link_completion_row(
         .flex_col()
         .justify_center()
         .when(index == selected, |row| row.bg(theme::raised()))
-        .hover(|row| row.bg(theme::raised()))
+        .when(index != selected, |row| row.hover(|s| s.bg(theme::HOVER)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.click_link_completion_row(index, window, cx);
         }))

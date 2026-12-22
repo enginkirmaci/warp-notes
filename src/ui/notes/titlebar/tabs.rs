@@ -139,8 +139,11 @@ impl NotesPage {
                         .a11y_button("Close tab")
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .rounded(px(4.))
-                        .p_0p5()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .hover(|close| close.bg(theme::raised()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -148,7 +151,7 @@ impl NotesPage {
                         }))
                         .child(icon(
                             "icons/icon-close.svg",
-                            px(theme::active_tokens().icon_nano),
+                            px(theme::active_tokens().icon_tiny),
                             theme::text_faint(),
                         )),
                 ),
@@ -161,7 +164,7 @@ impl NotesPage {
                 .a11y_button("New tab")
                 .cursor_pointer()
                 .flex_shrink_0()
-                .size(px(26.))
+                .size(px(theme::scaled(26.)))
                 .ml_1()
                 .rounded(px(6.))
                 .flex()
@@ -171,7 +174,7 @@ impl NotesPage {
                 .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
                 .child(icon(
                     "icons/icon-plus.svg",
-                    px(theme::icon_tiny()),
+                    px(theme::icon_small()),
                     theme::text_muted(),
                 )),
         );
