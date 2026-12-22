@@ -7963,7 +7963,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.70"
+version = "0.1.71"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7984,16 +7984,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.222"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.222"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8008,8 +8008,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.222"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -8021,8 +8021,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.222"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8036,8 +8036,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.222"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "anyhow",
  "gpui",
