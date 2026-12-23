@@ -1113,6 +1113,209 @@ fn right_clicking_a_rendered_block_image_copies_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn right_clicking_an_inline_image_opens_its_menu(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-inline-image-menu");
+    let alpha = home.join("notes/projects/alpha");
+    let assets = alpha.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("shot.png"), PNG_BYTES).unwrap();
+    let note = alpha.join("image.md");
+    std::fs::write(
+        &note,
+        "# Note\n\nBefore ![dot|80x40](assets/shot.png) after\n\nplain line\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+
+    let value = page.read_with(cx, |page, cx| page.editor_value(cx));
+    let markdown = "![dot|80x40](assets/shot.png)";
+    let image_offset = value
+        .find(markdown)
+        .expect("the inline image is in the note");
+    let image_bounds = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(image_offset..image_offset + markdown.len()))
+        })
+        .expect("the inline image is laid out");
+    // the kit bottom-aligns the image to its row; |80x40 is 80 wide, 40 tall
+    let row_bottom = image_bounds.origin.y + image_bounds.size.height;
+    let image_center = Point::new(
+        image_bounds.origin.x + px(40.),
+        row_bottom - px(40.) + px(20.),
+    );
+
+    cx.simulate_mouse_down(image_center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(image_center, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "image-menu").is_some(),
+        "right-clicking the inline image opens the app menu"
+    );
+    assert!(
+        bounds(cx, "image-menu-copy-image").is_some(),
+        "the menu offers Copy as image"
+    );
+    assert!(
+        bounds(cx, "kbd:ctrl-c").is_none(),
+        "the kit editor menu does not open behind the image menu"
+    );
+
+    click(cx, "image-menu-copy-image");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as image writes the clipboard");
+    assert_eq!(item.entries.len(), 1, "one image entry: {item:?}");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.bytes, PNG_BYTES, "the source file's own bytes");
+            assert_eq!(image.format, gpui::ImageFormat::Png);
+        }
+        other => panic!("expected an image entry, got {other:?}"),
+    }
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "copying closes the image menu"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("copied image"),
+    );
+
+    let text_offset = value.find("Before").expect("the text before the image");
+    let text_bounds = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(text_offset..text_offset + "Before".len()))
+        })
+        .expect("the text is laid out");
+    let text_point = Point::new(
+        text_bounds.origin.x + px(4.),
+        text_bounds.origin.y + text_bounds.size.height / 2.,
+    );
+    cx.simulate_mouse_down(text_point, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(text_point, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "right-clicking surrounding text does not open the image menu"
+    );
+    assert!(
+        bounds(cx, "kbd:ctrl-c").is_some(),
+        "the kit editor menu still opens on surrounding text"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn right_clicking_a_revealed_image_opens_its_menu(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-revealed-image-menu");
+    let alpha = home.join("notes/projects/alpha");
+    let assets = alpha.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("shot.png"), PNG_BYTES).unwrap();
+    let note = alpha.join("image.md");
+    std::fs::write(
+        &note,
+        "# Note\n\n![shot|160x120](assets/shot.png)\n\nplain line\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    let value = page.read_with(cx, |page, cx| page.editor_value(cx));
+    let image_offset = value
+        .find("![shot")
+        .expect("the image source is in the note");
+    // put the caret inside the image's markdown line so its source is revealed
+    editor.update(cx, |state, cx| {
+        state.set_selected_range(image_offset + 2..image_offset + 2, cx)
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+
+    let live = bounds(cx, "notes-live").expect("the live editor is drawn");
+    let source_bounds = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(image_offset..image_offset))
+        })
+        .expect("the revealed source line is laid out");
+    let image_top = source_bounds.origin.y + source_bounds.size.height;
+    let image_left = live.origin.x + px(1.5 * theme::font_note());
+    let image_center = Point::new(image_left + px(80.), image_top + px(60.));
+
+    cx.simulate_mouse_down(image_center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(image_center, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "image-menu").is_some(),
+        "right-clicking the revealed image opens the app menu"
+    );
+    assert!(
+        bounds(cx, "image-menu-copy-image").is_some(),
+        "the menu offers Copy as image"
+    );
+    assert!(
+        bounds(cx, "kbd:ctrl-c").is_none(),
+        "the kit editor menu does not open behind the image menu"
+    );
+
+    click(cx, "image-menu-copy-image");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as image writes the clipboard");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.bytes, PNG_BYTES, "the source file's own bytes");
+            assert_eq!(image.format, gpui::ImageFormat::Png);
+        }
+        other => panic!("expected an image entry, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
 fn ctrl_f_opens_find_and_selects_the_first_match(cx: &mut TestAppContext) {
     let _guard = hold_home();
     cx.update(gpui_kit::init);
