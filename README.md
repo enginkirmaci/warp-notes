@@ -40,8 +40,9 @@ result approval before cleanup removes the task branches.
 - **A live editor** that works like Obsidian's live preview: markdown renders
   in place with its syntax hidden until the caret touches it, checkboxes
   toggle on click, Enter continues lists, links and `[[wikilinks]]` open on
-  click, and `Ctrl+F` finds. Frontmatter is a Properties panel, tables grow
-  from their add strips, and images sit inside sentences.
+  click, and `Ctrl+F` finds. Right-clicking a rendered local image offers
+  **Copy as image** and **Copy as Markdown**. Frontmatter is a Properties panel,
+  tables grow from their add strips, and images sit inside sentences.
 - **A folder and file tree** with capped full-text search and dirty-buffer-safe
   navigation. A row's action menu renames, moves, duplicates, creates folders
   and copies store-relative paths, and opens the row's folder in the desktop

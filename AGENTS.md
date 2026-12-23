@@ -222,6 +222,18 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   editor's frame is a keystroke behind, the picker asks for one more frame
   rather than drawing at a stale caret. No alias, heading or embed completion
   yet.
+- **The image menu is the app's own context menu on rendered local images.**
+  `src/ui/notes/image_menu.rs` resolves a Markdown image source to a readable
+  local file (`http(s)` and missing files are skipped) and intercepts a right
+  press over a rendered image on `#notes-live` before the kit; every other
+  right press keeps the kit editor menu. It opens `image-menu` anchored at the
+  pointer with `image-menu-copy-image` (only when a local file resolved) and
+  `image-menu-copy-markdown`; the latter writes the image object's exact source
+  slice and never reads the file. The editor keeps the keyboard on open;
+  Escape, a left/right press outside the card, a note/tab/section switch, an
+  editor revision or selection change, or a modal card/command palette drops
+  the menu, and a non-image right press clears any stale menu before the kit
+  menu opens.
 - **A modal card owns the keyboard; a popover menu does not.** While a card is
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a
