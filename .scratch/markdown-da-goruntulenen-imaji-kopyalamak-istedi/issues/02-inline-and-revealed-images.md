@@ -3,6 +3,8 @@
 **Status:** ready-for-agent
 **Category:** enhancement
 **Blocked by:** 01
+**Base:** 9f216bb4c5c14cb5612127556f1ddf8b54f1855e
+**Branch:** agent/02-inline-and-source-revealed-image-targets
 
 ## What to build
 
