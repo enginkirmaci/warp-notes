@@ -3,6 +3,8 @@
 **Status:** ready-for-agent
 **Category:** enhancement
 **Blocked by:** 02
+**Base:** c76460f5b7aa9c119193f964db4451d8bbdf6957
+**Branch:** agent/03-copy-as-markdown-menu-lifecycle-and-docs
 
 ## What to build
 
