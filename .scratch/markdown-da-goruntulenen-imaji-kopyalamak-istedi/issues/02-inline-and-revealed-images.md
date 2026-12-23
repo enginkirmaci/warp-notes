@@ -1,10 +1,11 @@
 # 02: Inline and source-revealed image targets
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 01
 **Base:** 9f216bb4c5c14cb5612127556f1ddf8b54f1855e
 **Branch:** agent/02-inline-and-source-revealed-image-targets
+**Merged:** d124dd3dbc8e38ca00dccd16bbe2c95c25615a84
 
 ## What to build
 
