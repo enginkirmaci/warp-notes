@@ -1,10 +1,11 @@
 # 03: Copy as Markdown, menu lifecycle, and docs
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 02
 **Base:** c76460f5b7aa9c119193f964db4451d8bbdf6957
 **Branch:** agent/03-copy-as-markdown-menu-lifecycle-and-docs
+**Merged:** 89e2b6138f337c81ec86af3695a9e4d50ce3881e
 
 ## What to build
 
