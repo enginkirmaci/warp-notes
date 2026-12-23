@@ -1,10 +1,11 @@
 # 01: Image context menu with Copy as image for block images
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Base:** d7087341879176601a7bdb1482e4cb74c24d641c
 **Branch:** agent/01-image-context-menu-with-copy-as-image-for-blo
+**Merged:** 0a552f9937fdb91e924132a0255fe89412327ee5
 
 ## What to build
 
