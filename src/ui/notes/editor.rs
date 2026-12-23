@@ -1324,6 +1324,9 @@ impl NotesPage {
                         return;
                     }
                     let Some(menu) = this.image_target_at(event.position, window, cx) else {
+                        if this.image_menu.take().is_some() {
+                            cx.notify();
+                        }
                         return;
                     };
                     cx.stop_propagation();

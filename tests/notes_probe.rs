@@ -1381,6 +1381,239 @@ fn right_clicking_a_revealed_image_opens_its_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn image_menu_copies_markdown_and_closes_on_navigation_and_escape(cx: &mut TestAppContext) {
+    fn right_press(cx: &mut VisualTestContext, point: Point<Pixels>) {
+        cx.simulate_mouse_down(point, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(point, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    }
+
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-image-menu-lifecycle");
+    let alpha = home.join("notes/projects/alpha");
+    let assets = alpha.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("shot.png"), PNG_BYTES).unwrap();
+    let note = alpha.join("image.md");
+    let markdown = "![shot|160x120](assets/shot.png)";
+    std::fs::write(
+        &note,
+        format!(
+            "# Note\n\n{markdown}\n\n![r](https://example.com/a.png)\n\n![gone](assets/missing.png)\n\nplain line\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(alpha.join("other.md"), "# Other\n").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+
+    let live = bounds(cx, "notes-live").expect("the live editor is drawn");
+    let value = page.read_with(cx, |page, cx| page.editor_value(cx));
+    let image_offset = value
+        .find(markdown)
+        .expect("the image source is in the note");
+    let image_top = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(image_offset..image_offset))
+        })
+        .expect("the image line is laid out")
+        .origin
+        .y;
+    let image_left = live.origin.x + px(1.5 * theme::font_note());
+    let image_point = Point::new(image_left + px(80.), image_top + px(60.));
+
+    right_press(cx, image_point);
+    assert!(
+        bounds(cx, "image-menu").is_some(),
+        "right-clicking the block image opens the image menu"
+    );
+    assert!(
+        bounds(cx, "image-menu-copy-markdown").is_some(),
+        "the menu offers Copy as Markdown"
+    );
+    assert!(
+        bounds(cx, "image-menu-copy-image").is_some(),
+        "the local image also offers Copy as image"
+    );
+
+    click(cx, "image-menu-copy-markdown");
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "Copy as Markdown closes the menu"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("copied as Markdown"),
+        "the notice names the copied format"
+    );
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as Markdown writes the clipboard");
+    assert_eq!(item.entries.len(), 1, "one string entry: {item:?}");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::String(text) => {
+            assert_eq!(text.text.to_string(), markdown, "the image's exact source");
+        }
+        other => panic!("expected a string entry, got {other:?}"),
+    }
+
+    // Escape closes the menu, leaves the caret where it was, and keeps the
+    // keyboard in the editor.
+    let caret_before = page.read_with(cx, |page, cx| page.editor_selected_range(cx));
+    let editor_focus = editor.read_with(cx, |state, _| state.focus_handle().clone());
+    right_press(cx, image_point);
+    assert!(bounds(cx, "image-menu").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "Escape closes the image menu"
+    );
+    assert!(
+        cx.update(|window, _| editor_focus.is_focused(window)),
+        "Escape returns the keyboard to the editor"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.editor_selected_range(cx)),
+        caret_before,
+        "Escape assigns no selection change beyond the editor's own"
+    );
+
+    // A caret move drops the menu without acting.
+    right_press(cx, image_point);
+    assert!(bounds(cx, "image-menu").is_some());
+    let plain_offset = value
+        .find("plain line")
+        .expect("the plain line is in the note");
+    editor.update(cx, |state, cx| {
+        state.set_selected_range(plain_offset..plain_offset, cx);
+    });
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "a caret move closes the image menu"
+    );
+
+    // An outside left press on the scrim closes it.
+    right_press(cx, image_point);
+    assert!(bounds(cx, "image-menu").is_some());
+    let outside = Point::new(
+        live.origin.x + live.size.width - px(20.),
+        live.origin.y + live.size.height - px(20.),
+    );
+    cx.simulate_click(outside, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "an outside left press closes the image menu"
+    );
+
+    // And an outside right press does too.
+    right_press(cx, image_point);
+    assert!(bounds(cx, "image-menu").is_some());
+    cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(outside, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "an outside right press closes the image menu"
+    );
+
+    // Switching section drops the menu without touching the clipboard.
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into())));
+    right_press(cx, image_point);
+    assert!(bounds(cx, "image-menu").is_some());
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        bounds(cx, "notes-sidebar").is_none(),
+        "Ctrl+, left the Notes section"
+    );
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "a section switch drops the image menu"
+    );
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("the sentinel clipboard item");
+    let copied = item.entries.iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(text) => Some(text.text.to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        copied.as_deref(),
+        Some("sentinel"),
+        "switching section copies nothing"
+    );
+
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    for _ in 0..2 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+
+    // Remote and missing local sources keep the kit's editor menu and never
+    // open an image menu.
+    for absent in [
+        "![r](https://example.com/a.png)",
+        "![gone](assets/missing.png)",
+    ] {
+        let offset = value.find(absent).expect("the source line is in the note");
+        let line = editor
+            .read_with(cx, |state, _| {
+                state.range_to_bounds(&(offset..offset + absent.len()))
+            })
+            .unwrap_or_else(|| panic!("{absent} is laid out"));
+        let point = Point::new(
+            line.origin.x + px(4.),
+            line.origin.y + line.size.height / 2.,
+        );
+        right_press(cx, point);
+        assert!(
+            bounds(cx, "image-menu").is_none(),
+            "right-clicking {absent} opens no image menu"
+        );
+        assert!(
+            bounds(cx, "kbd:ctrl-c").is_some(),
+            "right-clicking {absent} leaves the kit editor menu"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
 fn ctrl_f_opens_find_and_selects_the_first_match(cx: &mut TestAppContext) {
     let _guard = hold_home();
     cx.update(gpui_kit::init);

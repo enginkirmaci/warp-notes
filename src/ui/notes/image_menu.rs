@@ -26,10 +26,12 @@ const MARGIN_X_EM: f32 = 1.5;
 #[derive(Clone, Debug)]
 pub(super) struct ImageMenu {
     pub(super) note: PathBuf,
+    pub(super) tab: usize,
     pub(super) revision: u64,
     pub(super) range: Range<usize>,
+    pub(super) selection: Range<usize>,
     pub(super) markdown: String,
-    pub(super) path: PathBuf,
+    pub(super) path: Option<PathBuf>,
     pub(super) x: f32,
     pub(super) y: f32,
 }
@@ -239,10 +241,12 @@ impl NotesPage {
                     let markdown = source.get(object.range.clone())?.to_string();
                     return Some(ImageMenu {
                         note,
+                        tab: self.active_tab,
                         revision,
                         range: object.range.clone(),
+                        selection,
                         markdown,
-                        path,
+                        path: Some(path),
                         x,
                         y,
                     });
@@ -269,14 +273,18 @@ impl NotesPage {
         cx.notify();
     }
 
-    /// Keeps the menu only while the note, revision and source slice it was
-    /// opened over still match.
+    /// Keeps the menu only while the section, note, tab, editor state
+    /// (revision and selection) and source slice it was opened over still
+    /// match.
     pub(super) fn image_menu_current(&self, menu: &ImageMenu, cx: &Context<Self>) -> bool {
-        if self.section != super::Section::Notes || self.open_note.as_ref() != Some(&menu.note) {
+        if self.section != super::Section::Notes
+            || self.open_note.as_ref() != Some(&menu.note)
+            || self.active_tab != menu.tab
+        {
             return false;
         }
         let editor = self.editor.read(cx);
-        if editor.revision() != menu.revision {
+        if editor.revision() != menu.revision || editor.selected_range() != menu.selection {
             return false;
         }
         let value = editor.value();
@@ -301,15 +309,18 @@ impl NotesPage {
         let Some(menu) = self.image_menu.clone() else {
             return;
         };
-        let outcome = match std::fs::read(&menu.path) {
-            Ok(bytes) => match crate::image_clipboard::format_for_path(&menu.path) {
-                Some(format) => {
-                    crate::image_clipboard::write_image(cx, bytes, format);
-                    Ok(())
-                }
-                None => Err("unsupported image format".to_string()),
+        let outcome = match menu.path.as_ref() {
+            Some(path) => match std::fs::read(path) {
+                Ok(bytes) => match crate::image_clipboard::format_for_path(path) {
+                    Some(format) => {
+                        crate::image_clipboard::write_image(cx, bytes, format);
+                        Ok(())
+                    }
+                    None => Err("unsupported image format".to_string()),
+                },
+                Err(err) => Err(format!("could not read image: {err}")),
             },
-            Err(err) => Err(format!("could not read image: {err}")),
+            None => Err("no local image file".to_string()),
         };
         self.close_image_menu(window, cx);
         match outcome {
@@ -322,6 +333,17 @@ impl NotesPage {
         }
     }
 
+    /// Copies the image object's exact Markdown source slice without reading
+    /// the file, then closes the menu.
+    pub(super) fn copy_menu_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.image_menu.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(menu.markdown));
+        self.close_image_menu(window, cx);
+        self.notice(cx, NoticeKind::Info, "copied as Markdown");
+    }
+
     /// The image menu's popover over a full-window scrim that closes it on an
     /// outside press. The editor keeps the keyboard while it is up.
     pub(super) fn render_image_menu(
@@ -330,7 +352,7 @@ impl NotesPage {
         menu: ImageMenu,
     ) -> AnyElement {
         let at = point(px(menu.x), px(menu.y));
-        let card = warpui_kit_core::controls::popover_card()
+        let mut card = warpui_kit_core::controls::popover_card()
             .id("image-menu")
             .debug_selector(|| "image-menu".into())
             .w(px(crate::theme::MENU_WIDTH))
@@ -338,7 +360,9 @@ impl NotesPage {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(menu_item(
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        if menu.path.is_some() {
+            card = card.child(menu_item(
                 "image-menu-copy-image",
                 "Copy as image",
                 None,
@@ -346,6 +370,15 @@ impl NotesPage {
                     this.copy_menu_image(window, cx);
                 }),
             ));
+        }
+        let card = card.child(menu_item(
+            "image-menu-copy-markdown",
+            "Copy as Markdown",
+            None,
+            cx.listener(|this, _, window, cx| {
+                this.copy_menu_markdown(window, cx);
+            }),
+        ));
         div()
             .id("image-menu-scrim")
             .absolute()
