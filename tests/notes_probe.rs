@@ -1125,7 +1125,7 @@ fn right_clicking_an_inline_image_opens_its_menu(cx: &mut TestAppContext) {
     let note = alpha.join("image.md");
     std::fs::write(
         &note,
-        "# Note\n\nBefore ![dot|80x40](assets/shot.png) after\n\nplain line\n",
+        "# Note\n\nBefore ![dot|80x40](assets/shot.png) after\n\n- item ![bullet|80x40](assets/shot.png) end\n\n> quote ![quoted|80x40](assets/shot.png) done\n\nplain line\n",
     )
     .unwrap();
     let (handle, page) = open_page(
@@ -1202,6 +1202,69 @@ fn right_clicking_an_inline_image_opens_its_menu(cx: &mut TestAppContext) {
             .as_deref(),
         Some("copied image"),
     );
+
+    // With the caret touching the image its Markdown source is revealed in
+    // front of the picture; the rendered target moves right of the source.
+    editor.update(cx, |state, cx| {
+        state.set_selected_range(image_offset + 2..image_offset + 2, cx)
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+    let revealed_bounds = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(image_offset..image_offset + markdown.len()))
+        })
+        .expect("the revealed inline image is laid out");
+    let revealed_bottom = revealed_bounds.origin.y + revealed_bounds.size.height;
+    let revealed_left = revealed_bounds.origin.x + revealed_bounds.size.width;
+    let revealed_center = Point::new(revealed_left + px(40.), revealed_bottom - px(40.) + px(20.));
+
+    cx.simulate_mouse_down(revealed_center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(revealed_center, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "image-menu").is_some(),
+        "right-clicking the revealed inline image opens the app menu"
+    );
+    assert!(
+        bounds(cx, "image-menu-copy-image").is_some(),
+        "the revealed inline menu offers Copy as image"
+    );
+    click(cx, "image-menu-copy-image");
+    assert!(
+        bounds(cx, "image-menu").is_none(),
+        "copying the revealed inline image closes the menu"
+    );
+
+    // Inline images inside a list item and a quote flow with their text.
+    for markdown in [
+        "![bullet|80x40](assets/shot.png)",
+        "![quoted|80x40](assets/shot.png)",
+    ] {
+        let offset = value
+            .find(markdown)
+            .expect("the inline image is in the note");
+        let flowed = editor
+            .read_with(cx, |state, _| {
+                state.range_to_bounds(&(offset..offset + markdown.len()))
+            })
+            .expect("the flowed image is laid out");
+        let row_bottom = flowed.origin.y + flowed.size.height;
+        let center = Point::new(flowed.origin.x + px(40.), row_bottom - px(40.) + px(20.));
+        cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        assert!(
+            bounds(cx, "image-menu").is_some(),
+            "right-clicking {markdown} opens the app menu"
+        );
+        click(cx, "image-menu-copy-image");
+    }
 
     let text_offset = value.find("Before").expect("the text before the image");
     let text_bounds = editor
@@ -1280,7 +1343,9 @@ fn right_clicking_a_revealed_image_opens_its_menu(cx: &mut TestAppContext) {
         .expect("the revealed source line is laid out");
     let image_top = source_bounds.origin.y + source_bounds.size.height;
     let image_left = live.origin.x + px(1.5 * theme::font_note());
-    let image_center = Point::new(image_left + px(80.), image_top + px(60.));
+    // Click near the bottom of the rendered picture: a caret-top rectangle
+    // (the pre-reveal rule) would end one line-height above here and miss.
+    let image_center = Point::new(image_left + px(80.), image_top + px(108.));
 
     cx.simulate_mouse_down(image_center, MouseButton::Right, Modifiers::default());
     cx.simulate_mouse_up(image_center, MouseButton::Right, Modifiers::default());

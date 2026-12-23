@@ -1,8 +1,9 @@
 //! The app-owned context menu for a rendered local image in the live editor.
 //!
 //! The kit's editable editor menu has no host hook, so the page intercepts a
-//! right press over a rendered block image on `#notes-live` before the kit's
-//! own menu opens. Every other press falls through to the kit untouched.
+//! right press over a rendered local image—block or inline, unrevealed or
+//! source-revealed—on `#notes-live` before the kit's own menu opens. Every
+//! other press falls through to the kit untouched.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
