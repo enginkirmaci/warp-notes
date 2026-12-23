@@ -12,8 +12,8 @@ use crate::ui::settings::SettingsSection;
 use crate::ui_prefs::UiPrefs;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, MouseButton, Pixels, ScrollHandle, ScrollStrategy, UniformListScrollHandle,
-    Window, div,
+    Bounds, Context, Entity, MouseButton, Pixels, ScrollHandle, ScrollStrategy,
+    UniformListScrollHandle, Window, div,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use std::cell::Cell;
@@ -28,6 +28,7 @@ mod ai;
 mod commands;
 mod dialogs;
 mod editor;
+mod image_menu;
 mod link_completion;
 mod notices;
 mod palette;
@@ -45,6 +46,7 @@ mod util;
 use commands::CommandPaletteMode;
 use dialogs::{EDITOR_SHORTCUTS, PromptState, RowMenu, TREE_SHORTCUTS, TabMenu, WRITING_SHORTCUTS};
 use editor::{Backlink, ContextTab, FormatStateCache, Heading, InsertMenu, TextStats};
+use image_menu::ImageMenu;
 use link_completion::{
     LinkCompletionAccept, LinkCompletionDismiss, LinkCompletionDown, LinkCompletionUp,
 };
@@ -372,6 +374,9 @@ pub struct NotesPage {
     /// paint: the results popup hangs off it, and the field is not at the
     /// window's centre (the brand and app links sit to its left).
     search_field_box: Rc<Cell<Option<(f32, f32)>>>,
+    /// The `#notes-live` editor box painted this frame, for hit-testing a
+    /// rendered image against the editor column geometry.
+    live_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     search: Entity<InputState>,
     search_hits: Vec<notes_core::NotesSearchHit>,
     /// Whether a cap (the 2000-file budget or the 2 MB-per-note content cap)
@@ -464,6 +469,8 @@ pub struct NotesPage {
     /// The toolbar's Ekle menu: where the insert door was pressed, and the
     /// note it was opened on. A popover, not a card: it takes no focus.
     insert_menu: Option<InsertMenu>,
+    /// The rendered image's right-click menu, anchored at the pointer.
+    image_menu: Option<ImageMenu>,
     /// The Trash dialog: list, restore, empty.
     trash_open: bool,
     /// The Trash card's own focus, so Escape reaches its handler: a card with
@@ -876,6 +883,7 @@ impl NotesPage {
             format_state_cache: FormatStateCache::default(),
             age_cache: None,
             search_field_box: Rc::new(Cell::new(None)),
+            live_bounds: Rc::new(Cell::new(None)),
             search,
             search_hits: Vec::new(),
             search_capped: false,
@@ -921,6 +929,7 @@ impl NotesPage {
             create_menu: None,
             tab_menu: None,
             insert_menu: None,
+            image_menu: None,
             trash_open: false,
             trash_focus: cx.focus_handle(),
             recovery_open: false,
@@ -1346,6 +1355,9 @@ impl Render for NotesPage {
                     // in the note the insert door belongs to
                     this.close_insert_menu(window, cx);
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.image_menu.is_some() {
+                    this.close_image_menu(window, cx);
+                    cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.running_open {
                     this.running_open = false;
                     cx.notify();
@@ -1488,6 +1500,13 @@ impl Render for NotesPage {
                 root = root.child(self.render_insert_menu(cx, menu));
             } else {
                 self.insert_menu = None;
+            }
+        }
+        if let Some(menu) = self.image_menu.clone() {
+            if self.image_menu_current(&menu, cx) && !self.overlay_owns_screen() {
+                root = root.child(self.render_image_menu(cx, menu));
+            } else {
+                self.image_menu = None;
             }
         }
         if let Some(prompt) = self.prompt.clone() {

@@ -7,8 +7,8 @@ use crate::ui::A11y;
 use crate::ui::icon;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, FontWeight, MouseButton, SharedString, WeakEntity, Window, anchored, div, point,
-    px,
+    App, Context, FontWeight, MouseButton, SharedString, WeakEntity, Window, anchored, canvas, div,
+    point, px,
 };
 use std::path::{Path, PathBuf};
 use warpui_kit_core::{motion, shell};
@@ -1304,16 +1304,43 @@ impl NotesPage {
         // drawn (the empty state above has no input to land in)
         let editor_focus = self.editor.read(cx).focus_handle().clone();
         self.pane_nav.register(&editor_focus);
+        let live_bounds = self.live_bounds.clone();
         div()
             .id("notes-live")
             .debug_selector(|| "notes-live".into())
+            .relative()
             .flex_1()
             .min_h_0()
             // the editor scrolls on every wheel over its surface (its own
             // handler, scrollbar included) and never chains past its edge —
             // so the event ends here instead of reaching anything outside
             .on_scroll(|_, _, cx| cx.stop_propagation())
+            // a right press over a rendered local image belongs to the app's
+            // image menu; every other right press falls through to the kit's
+            // editor menu unchanged
+            .capture_any_mouse_down(cx.listener(
+                |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button != MouseButton::Right {
+                        return;
+                    }
+                    let Some(menu) = this.image_target_at(event.position, window, cx) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    this.open_image_menu(menu, window, cx);
+                },
+            ))
             .child(self.editor_element(cx))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, _, _| {
+                        live_bounds.set(Some(bounds));
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
             .into_any_element()
     }
 }
