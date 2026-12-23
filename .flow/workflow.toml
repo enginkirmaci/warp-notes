@@ -1,15 +1,8 @@
 schema = 3
 name = "implement"
-revision = 1
+revision = 2
 max_parallel = 2
 
-# Warp Notes follows warp-flow's current pipeline: read the request once and
-# approve the plan, build each task in its own worktree, run the repository's
-# own checks cheapest first, review, bump once, merge with named repair steps,
-# then let a person approve the closing report before cleanup removes the
-# task branches.
-
-# ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
 [[step]]
 id = "analyze"
 kind = "harness"
@@ -17,12 +10,11 @@ enabled = true
 skill = "analyze"
 harness = "opencode-v2"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "high"
 produces = "spec.md"
 per_task = false
 push = false
 
-# HITL #1: the plan is approved before any task work starts.
 [[step]]
 id = "approve-plan"
 kind = "question"
@@ -35,7 +27,6 @@ to = "analyze"
 when = "answer_no"
 max = 2
 
-# ═══ 2. IMPLEMENTATION ════════════════════════════════════════════════════
 [[step]]
 id = "code"
 kind = "harness"
@@ -43,14 +34,10 @@ enabled = true
 skill = "code"
 harness = "opencode-v2"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "low"
 per_task = true
 push = false
 
-# ═══ 3. DETERMINISTIC GATES ═══════════════════════════════════════════════
-# These are the app repo's CI checks (Version consistency, fmt, clippy,
-# tests), cheapest first. Each gate names the step it measures so the task
-# lane hangs off `code` instead of the plan above it.
 [[step]]
 id = "version"
 kind = "gate"
@@ -115,10 +102,6 @@ to = "code"
 when = "gate_failed"
 max = 2
 
-# ═══ 4. AI REVIEW ═════════════════════════════════════════════════════════
-# Only runs when every gate is green. A `changes` verdict sends the task back
-# to `code` with a bounded budget; people can also request changes from the
-# Changes desk on the same edge and budget.
 [[step]]
 id = "review"
 kind = "harness"
@@ -127,8 +110,8 @@ skill = "review"
 harness = "opencode-v2"
 model = "opencode-go/deepseek-v4.1-flash"
 effort = "high"
-produces = "review.md"
 depends_on = ["test"]
+produces = "review.md"
 per_task = true
 push = false
 
@@ -137,10 +120,6 @@ to = "code"
 when = "verdict_changes"
 max = 3
 
-# ═══ 5. VERSION + MERGE ═══════════════════════════════════════════════════
-# The bump gate moves PATCH once on main before the queue lands anything
-# (ADR-0019). It names nothing, so it is the join under the whole task lane
-# and is not per task.
 [[step]]
 id = "bump"
 kind = "gate"
@@ -168,12 +147,11 @@ enabled = true
 skill = "merge-conflict"
 harness = "opencode-v2"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
 
-# The failed gate's output already names the target, so `high` is enough.
 [[step]]
 id = "fix-gates"
 kind = "harness"
@@ -186,9 +164,6 @@ depends_on = ["merge"]
 per_task = true
 push = false
 
-# ═══ 6. SUMMARY + FINAL HUMAN APPROVAL ════════════════════════════════════
-# summary.md is a review package for a person; it is written and read while
-# the merged tasks' branches still exist.
 [[step]]
 id = "summary"
 kind = "harness"
@@ -202,8 +177,6 @@ produces = "summary.md"
 per_task = false
 push = false
 
-# HITL #2: a `no` holds the result (no edge) so a person can look at the work
-# and approve it later from the Run or Changes desk; cleanup waits for yes.
 [[step]]
 id = "approve-result"
 kind = "question"

@@ -356,6 +356,18 @@ impl NotesPage {
                 }),
             ))
             .child(menu_item(
+                "notes-menu-open-folder",
+                "Open folder",
+                None,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.open_entry_folder(&path, is_folder, cx);
+                    }
+                }),
+            ))
+            .child(menu_item(
                 "notes-menu-rename",
                 "Rename…",
                 keycaps.then_some("F2"),

@@ -243,6 +243,25 @@ impl NotesPage {
         }
     }
 
+    /// The row menu's "Open folder": a note reveals its parent, a folder
+    /// opens itself, both in the desktop file manager.
+    pub(super) fn open_entry_folder(
+        &mut self,
+        path: &Path,
+        is_folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = crate::folder::entry_folder(path, is_folder);
+        if let Err(err) = crate::folder::open_folder(&folder) {
+            self.notice(
+                cx,
+                NoticeKind::Error,
+                &format!("could not open folder: {err}"),
+            );
+        }
+        cx.notify();
+    }
+
     /// The list pane: the tree tools over the tree, on the shell's list
     /// surface. Search does not replace the tree — its results are the title
     /// bar's popup — so the list keeps its scroll and selection while typing.
@@ -1387,6 +1406,38 @@ impl NotesPage {
         px(theme::TREE_INSET + depth as f32 * theme::tree_indent())
     }
 
+    /// The trailing slot a row's numeric fact and its verb share: the number
+    /// is drawn at rest and the "..." menu on hover, both centred in the
+    /// larger of the two so neither moves when the pointer enters the row.
+    fn row_trailer(label: String, actions: gpui::AnyElement) -> gpui::AnyElement {
+        div()
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .min_w(px(24.))
+            .h(px(24.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .group_hover("notes-row", |s| s.opacity(0.))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
     /// One row of the file tree: 44 px at the base text size, the selected one
     /// lifted with the accent down its left edge, and a `changes` dot on notes
     /// with unsaved text.
@@ -1426,6 +1477,7 @@ impl NotesPage {
         div()
             .id(id)
             .debug_selector(move || format!("note-item-{}", selector_name))
+            .group("notes-row")
             .a11y_tree_item(item.name.clone(), Some(expanded))
             .cursor_pointer()
             .flex()
@@ -1521,25 +1573,19 @@ impl NotesPage {
                     .text_color(theme::text_dim())
                     .child(item.name.clone()),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(
-                        self.folder_counts
-                            .get(&item.full_path)
-                            .copied()
-                            .unwrap_or_default()
-                            .to_string(),
-                    ),
-            )
-            .child(actions)
+            .child(Self::row_trailer(
+                self.folder_counts
+                    .get(&item.full_path)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+                actions,
+            ))
             .into_any_element()
     }
 
-    /// A note's row: the name at name size, its age on the right, the pin when
-    /// it has one, and the row's verb — a full-width band.
+    /// A note's row: the name at name size, the pin when it has one, and the
+    /// trailing age / row verb — a full-width band.
     pub(super) fn render_note_row(
         &mut self,
         item: &notes_core::NotesTreeItem,
@@ -1566,6 +1612,7 @@ impl NotesPage {
         div()
             .id(id)
             .debug_selector(move || format!("note-item-{}", selector_name))
+            .group("notes-row")
             .a11y_tree_item(item.name.clone(), None)
             .relative()
             .cursor_pointer()
@@ -1679,13 +1726,6 @@ impl NotesPage {
                         .bg(theme::CHANGES),
                 )
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(age),
-            )
             .when(pinned, |row| {
                 row.child(
                     div()
@@ -1711,11 +1751,12 @@ impl NotesPage {
                         )),
                 )
             })
-            .child(actions)
+            .child(Self::row_trailer(age, actions))
             .into_any_element()
     }
 
-    /// The row's trailing verb: the row menu, quiet until hovered.
+    /// The row's trailing verb: the row menu, tucked under the numeric fact
+    /// until the row is hovered.
     pub(super) fn row_actions(
         &self,
         item: &notes_core::NotesTreeItem,
@@ -1729,13 +1770,13 @@ impl NotesPage {
             .a11y_button("Note actions")
             .cursor_pointer()
             .flex_shrink_0()
-            .ml_1()
             .size(px(24.))
             .rounded(px(6.))
             .flex()
             .items_center()
             .justify_center()
-            .opacity(0.55)
+            .opacity(0.)
+            .group_hover("notes-row", |style| style.opacity(1.))
             .hover(|style| style.bg(theme::raised()).opacity(1.))
             // Mouse opens on the press, as the row menu always has; the click
             // handler is what an accessibility activation invokes.

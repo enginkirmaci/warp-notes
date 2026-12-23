@@ -1127,11 +1127,6 @@ impl Render for NotesPage {
                 .update(cx, |state, cx| state.set_note_names(names, cx));
             self.cache_link_candidates();
         }
-        // value() hands out a SharedString (a refcount bump); the per-frame
-        // work below stays allocation-free on &str so a long note does not
-        // re-copy its whole text every keystroke
-        let editor_text = self.editor.read(cx).value();
-        let dirty = self.open_note.is_some() && editor_text.as_ref() != self.saved_text.as_str();
         let page_focus = self.page_focus.clone();
         let mut root = div()
             .size_full()
@@ -1434,7 +1429,7 @@ impl Render for NotesPage {
                     .flex()
                     .flex_row()
                     .child(self.render_rail(cx))
-                    .child(self.render_body(dirty, window, cx)),
+                    .child(self.render_body(window, cx)),
             )
             .relative();
         // The inline `[[` picker hangs over the editor but under the modal

@@ -44,10 +44,11 @@ result approval before cleanup removes the task branches.
   from their add strips, and images sit inside sentences.
 - **A folder and file tree** with capped full-text search and dirty-buffer-safe
   navigation. A row's action menu renames, moves, duplicates, creates folders
-  and copies store-relative paths. A rename keeps `[[wikilinks]]` in step: the
-  links that named the old stem are rewritten across the open scope, through
-  the editor where the buffer is open (so an unsaved note keeps its text and
-  `Ctrl+Z` puts the old targets back), and the toast counts them.
+  and copies store-relative paths, and opens the row's folder in the desktop
+  file manager. A rename keeps `[[wikilinks]]` in step: the links that named
+  the old stem are rewritten across the open scope, through the editor where
+  the buffer is open (so an unsaved note keeps its text and `Ctrl+Z` puts the
+  old targets back), and the toast counts them.
 - **An order and a tag filter for the list**: the head toggles between name
   order and newest-first, and a chip row carries every `#tag` your notes
   declare (inline or in frontmatter) so one click narrows the tree to it. Both

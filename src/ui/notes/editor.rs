@@ -977,15 +977,9 @@ impl NotesPage {
             .into_any_element()
     }
 
-    /// The editor's head: the file name in mono, the unsaved mark, Save, and
-    /// Move to Trash, over the format bar.
     /// The editor's head: the note's identity, its facts, then the tools —
     /// Warp Station's detail head.
-    pub(super) fn render_editor_head(
-        &mut self,
-        dirty: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    pub(super) fn render_editor_head(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         // formatting row: fourteen buttons in four groups — text styles and
         // links; headings; lists and quote; block inserts — then the Ekle door
         // with its own group. Icon buttons where the asset set has a glyph and
@@ -1175,15 +1169,6 @@ impl NotesPage {
                                 .text_size(px(theme::font_meta()))
                                 .text_color(theme::DANGER)
                                 .child("● changed on disk"),
-                        )
-                    })
-                    .when(dirty && !self.conflict, |row| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(theme::font_meta()))
-                                .text_color(theme::CHANGES)
-                                .child("● unsaved"),
                         )
                     })
                     .child(

@@ -5881,6 +5881,44 @@ fn the_row_menu_draws_each_shortcut_as_a_keycap(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_row_menu_offers_open_folder_for_notes_and_folders(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-open-folder");
+    std::fs::create_dir_all(home.join("notes/projects/alpha/archive")).unwrap();
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // A note reveals the folder that holds it; a folder row opens itself.
+    right_click(cx, "note-item-note.md");
+    assert!(
+        bounds(cx, "notes-menu-open-folder").is_some(),
+        "a note row offers Open folder"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    right_click(cx, "note-item-archive");
+    assert!(
+        bounds(cx, "notes-menu-open-folder").is_some(),
+        "a folder row offers Open folder"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
 fn shift_f10_opens_the_cursor_rows_actions(cx: &mut TestAppContext) {
     let _guard = hold_home();
     cx.update(gpui_kit::init);

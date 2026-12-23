@@ -12,7 +12,6 @@ impl NotesPage {
     /// Everything right of the rail: the list and the editor (or Settings).
     pub(in crate::ui::notes) fn render_body(
         &mut self,
-        dirty: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -31,7 +30,7 @@ impl NotesPage {
                 let head = self
                     .open_note
                     .is_some()
-                    .then(|| self.render_editor_head(dirty, cx));
+                    .then(|| self.render_editor_head(cx));
                 let ai_band = self.render_ai_rewrite_band(cx);
                 let body = div()
                     .id("notes-editor-body")
