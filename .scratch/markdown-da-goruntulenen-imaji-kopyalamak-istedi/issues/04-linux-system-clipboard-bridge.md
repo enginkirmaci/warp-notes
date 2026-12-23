@@ -1,10 +1,11 @@
 # 04: Linux system clipboard bridge for copied images
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 01
 **Base:** 9f216bb4c5c14cb5612127556f1ddf8b54f1855e
 **Branch:** agent/04-linux-system-clipboard-bridge-for-copied-imag
+**Merged:** 804832ba9b1aa169769951aa49de8bac0bd24e46
 
 ## What to build
 
