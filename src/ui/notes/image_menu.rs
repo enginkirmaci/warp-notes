@@ -1,16 +1,17 @@
 //! The app-owned context menu for a rendered local image in the live editor.
 //!
 //! The kit's editable editor menu has no host hook, so the page intercepts a
-//! right press over a rendered block image on `#notes-live` before the kit's
-//! own menu opens. Every other press falls through to the kit untouched.
+//! right press over a rendered local image—block or inline, unrevealed or
+//! source-revealed—on `#notes-live` before the kit's own menu opens. Every
+//! other press falls through to the kit untouched.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, ImgResourceLoader, MouseButton, Pixels, Point, Resource, Window, anchored,
-    div, point, px,
+    AnyElement, Bounds, Context, ImgResourceLoader, MouseButton, Pixels, Point, Resource, Window,
+    anchored, div, point, px,
 };
 use warpui_kit_markdown::live::{InlineObjectKind, LiveLineKind};
 use warpui_kit_markdown::parse_document;
@@ -99,9 +100,70 @@ fn fit_width(width: f32, height: f32, room: f32) -> (f32, f32) {
     }
 }
 
+/// Whether the selection touches `range` both ends inclusive, the kit's
+/// `Reveal::touches` rule.
+fn selection_touches(selection: &Range<usize>, range: &Range<usize>) -> bool {
+    selection.start <= range.end && selection.end >= range.start
+}
+
+/// A rendered image's window rectangle.
+struct ObjectRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl ObjectRect {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+}
+
+/// The shared image rectangle: a block image sits in the column below its
+/// source line when revealed, while an inline image sits on its row's bottom
+/// edge and moves right of its revealed source.
+fn object_rect(
+    bounds: Bounds<Pixels>,
+    column_left: f32,
+    block: bool,
+    revealed: bool,
+    fitted: (f32, f32),
+) -> ObjectRect {
+    let bounds_x = bounds.origin.x.as_f32();
+    let bounds_y = bounds.origin.y.as_f32();
+    let bounds_w = bounds.size.width.as_f32();
+    let bounds_h = bounds.size.height.as_f32();
+    let (width, height) = fitted;
+    if block {
+        ObjectRect {
+            x: column_left,
+            y: if revealed {
+                bounds_y + bounds_h
+            } else {
+                bounds_y
+            },
+            width,
+            height,
+        }
+    } else {
+        let (x, width) = if revealed {
+            (bounds_x + bounds_w, width)
+        } else {
+            (bounds_x, bounds_w)
+        };
+        ObjectRect {
+            x,
+            y: bounds_y + bounds_h - height,
+            width,
+            height,
+        }
+    }
+}
+
 impl NotesPage {
-    /// The block image under `position`, if it is rendered and points at a
-    /// readable local file.
+    /// The rendered image under `position`, if it points at a readable local
+    /// file.
     pub(super) fn image_target_at(
         &self,
         position: Point<Pixels>,
@@ -110,9 +172,14 @@ impl NotesPage {
     ) -> Option<ImageMenu> {
         let note = self.open_note.clone()?;
         let live = self.live_bounds.get()?;
-        let (revision, text) = {
+        let (revision, text, selection, focused) = {
             let editor = self.editor.read(cx);
-            (editor.revision(), editor.value())
+            (
+                editor.revision(),
+                editor.value(),
+                editor.selected_range(),
+                editor.focus_handle().is_focused(window),
+            )
         };
         let source = text.as_ref();
         let doc = parse_document(source);
@@ -124,68 +191,62 @@ impl NotesPage {
         let x = position.x.as_f32();
         let y = position.y.as_f32();
         for line in &doc.lines {
-            if !matches!(line.kind, LiveLineKind::Paragraph) {
-                continue;
-            }
             let Some(body) = source.get(line.range.clone()) else {
                 continue;
             };
             let trimmed = body.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let start = line.range.start + (body.len() - body.trim_start().len());
-            let whole = start..start + trimmed.len();
-            let Some(object) = line.objects.iter().find(|object| {
-                object.range == whole && matches!(&object.kind, InlineObjectKind::Image { .. })
-            }) else {
-                continue;
-            };
-            let InlineObjectKind::Image {
-                src,
-                width: want_w,
-                height: want_h,
-            } = &object.kind
-            else {
-                continue;
-            };
-            let Some(path) = resolve_image_path(&note, src) else {
-                continue;
-            };
-            let resource: Resource = Resource::Path(path.clone().into());
-            // the kit's layout already registered the asset through `use_asset`;
-            // an event handler reads the same cache entry with `get_asset`
-            // because `use_asset` is paint-phase only in this gpui rev.
-            let Some(Ok(image)) = window.get_asset::<ImgResourceLoader>(&resource, cx) else {
-                continue;
-            };
-            let natural = image.size(0);
-            let (w, h) = requested_size(
-                natural.width.0 as f32,
-                natural.height.0 as f32,
-                *want_w,
-                *want_h,
-            );
-            let (w, h) = fit_width(w, h, column_width);
-            let Some(top) = self
-                .editor
-                .read(cx)
-                .range_to_bounds(&(line.range.start..line.range.start))
-            else {
-                continue;
-            };
-            let top = top.origin.y.as_f32();
-            if x >= left && x <= left + w && y >= top && y <= top + h {
-                let markdown = source.get(object.range.clone())?.to_string();
-                return Some(ImageMenu {
-                    note,
-                    revision,
-                    range: object.range.clone(),
-                    markdown,
-                    path,
-                    x,
-                    y,
-                });
+            let whole = (!trimmed.is_empty()).then(|| {
+                let start = line.range.start + (body.len() - body.trim_start().len());
+                start..start + trimmed.len()
+            });
+            for object in &line.objects {
+                let InlineObjectKind::Image {
+                    src,
+                    width: want_w,
+                    height: want_h,
+                } = &object.kind
+                else {
+                    continue;
+                };
+                let block = matches!(line.kind, LiveLineKind::Paragraph)
+                    && whole.as_ref() == Some(&object.range);
+                let Some(path) = resolve_image_path(&note, src) else {
+                    continue;
+                };
+                let resource: Resource = Resource::Path(path.clone().into());
+                // the kit's layout already registered the asset through
+                // `use_asset`; an event handler reads the same cache entry with
+                // `get_asset` because `use_asset` is paint-phase only in this
+                // gpui rev.
+                let Some(Ok(image)) = window.get_asset::<ImgResourceLoader>(&resource, cx) else {
+                    continue;
+                };
+                let natural = image.size(0);
+                let (w, h) = requested_size(
+                    natural.width.0 as f32,
+                    natural.height.0 as f32,
+                    *want_w,
+                    *want_h,
+                );
+                let fitted = fit_width(w, h, column_width);
+                let reveal_range = if block { &line.range } else { &object.range };
+                let revealed = focused && selection_touches(&selection, reveal_range);
+                let Some(bounds) = self.editor.read(cx).range_to_bounds(&object.range) else {
+                    continue;
+                };
+                let rect = object_rect(bounds, left, block, revealed, fitted);
+                if rect.contains(x, y) {
+                    let markdown = source.get(object.range.clone())?.to_string();
+                    return Some(ImageMenu {
+                        note,
+                        revision,
+                        range: object.range.clone(),
+                        markdown,
+                        path,
+                        x,
+                        y,
+                    });
+                }
             }
         }
         None
@@ -361,5 +422,63 @@ mod tests {
         assert_eq!(requested_size(240., 120., Some(60), Some(10)), (60., 10.));
         assert_eq!(fit_width(240., 120., 500.), (240., 120.));
         assert_eq!(fit_width(1000., 500., 500.), (500., 250.));
+    }
+
+    #[test]
+    fn selection_touches_matches_the_reveal_rule() {
+        assert!(selection_touches(&(10..10), &(10..20)));
+        assert!(selection_touches(&(20..20), &(10..20)));
+        assert!(selection_touches(&(5..25), &(10..20)));
+        assert!(!selection_touches(&(9..9), &(10..20)));
+        assert!(!selection_touches(&(21..21), &(10..20)));
+    }
+
+    #[test]
+    fn object_rects_bottom_align_inline_images_and_offset_revealed_blocks() {
+        use gpui::size;
+
+        // an inline image on a row whose text box is 24 tall with rows wrapping
+        // 40 tall: bottom-aligned to the row's bottom (54), not the text top
+        let inline_bounds = Bounds::new(point(px(10.), px(30.)), size(px(60.), px(24.)));
+        let inline = object_rect(inline_bounds, 4., false, false, (80., 40.));
+        assert_eq!(
+            (inline.x, inline.y, inline.width, inline.height),
+            (10., 14., 60., 40.)
+        );
+
+        // with its source revealed the image starts to the right of the source
+        // and takes its fitted width
+        let revealed_inline = object_rect(inline_bounds, 4., false, true, (80., 40.));
+        assert_eq!(
+            (
+                revealed_inline.x,
+                revealed_inline.y,
+                revealed_inline.width,
+                revealed_inline.height
+            ),
+            (70., 14., 80., 40.)
+        );
+
+        let block_bounds = Bounds::new(point(px(4.), px(20.)), size(px(1.), px(24.)));
+        let unrevealed_block = object_rect(block_bounds, 4., true, false, (160., 120.));
+        assert_eq!(
+            (
+                unrevealed_block.x,
+                unrevealed_block.y,
+                unrevealed_block.width,
+                unrevealed_block.height
+            ),
+            (4., 20., 160., 120.)
+        );
+        let revealed_block = object_rect(block_bounds, 4., true, true, (160., 120.));
+        assert_eq!(
+            (
+                revealed_block.x,
+                revealed_block.y,
+                revealed_block.width,
+                revealed_block.height
+            ),
+            (4., 44., 160., 120.)
+        );
     }
 }
