@@ -6,6 +6,7 @@ pub mod assets;
 pub mod atomic_write;
 pub mod export;
 pub mod folder;
+pub mod image_clipboard;
 pub mod logging;
 pub mod notes_store;
 pub mod notify;
