@@ -3,10 +3,9 @@ issue: markdown-da-goruntulenen-imaji-kopyalamak-istedi
 workflow: implement
 revision: 2
 max_attempts: 3
-status: running
-running: merge@03
+status: done
 started: 2026-12-23T19:10:57Z
-updated: 2026-12-23T20:01:40Z
+updated: 2026-12-24T08:15:50Z
 ---
 # Run: implement
 
@@ -51,3 +50,7 @@ updated: 2026-12-23T20:01:40Z
 | test | 03 | 1 | passed | 2026-12-23T19:59:44Z |
 | review | 03 | 1 | done | 2026-12-23T20:01:13Z |
 | merge | 03 | 1 | merged | 2026-12-23T20:01:40Z |
+| summary | - | 1 | done | 2026-12-23T20:01:54Z |
+| approve-result | - | 1 | waiting | 2026-12-23T20:01:54Z |
+| approve-result | - | 1 | done | 2026-12-24T08:15:49Z |
+| cleanup | - | 1 | done | 2026-12-24T08:15:50Z |
