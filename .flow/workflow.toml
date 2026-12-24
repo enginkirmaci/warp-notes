@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 6
+revision = 7
 max_parallel = 2
 
 # rev 5 — the audit-driven flow (see warp-flow reports/flow-run-audit):
@@ -23,7 +23,7 @@ kind = "harness"
 enabled = true
 skill = "analyze"
 harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 produces = "spec.md"
 per_task = false
@@ -49,7 +49,7 @@ kind = "harness"
 enabled = true
 skill = "code"
 harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "low"
 per_task = true
 push = false
@@ -130,7 +130,7 @@ kind = "harness"
 enabled = true
 skill = "review"
 harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 produces = "review.md"
 depends_on = ["test"]
@@ -170,7 +170,7 @@ kind = "harness"
 enabled = true
 skill = "merge-conflict"
 harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]
 per_task = true
@@ -182,14 +182,14 @@ kind = "harness"
 enabled = true
 skill = "fix-gates"
 harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
 
 # ═══ 6. ÖZET + SON İNSAN ONAYI ════════════════════════════════════════════
-# rev 6: summary.md motorun deterministik kapanış raporu (model çağrısı yok:
+# rev 7: model CommandCode DeepSeek V4.1 Flash; summary.md motorun deterministik kapanış raporu (model çağrısı yok:
 # spec başlığı/risk, görevler ve merge commit'leri, değişen dosyalar, gate
 # kanıtı, review verdict'leri, onarımlar, sorular ve deneme sayıları).
 # approve-result raporu onaylar; cleanup'ı o korur (ADR-0021).
