@@ -1,20 +1,35 @@
 schema = 3
 name = "implement"
-revision = 2
+revision = 5
 max_parallel = 2
 
+# rev 5 — the audit-driven flow (see warp-flow reports/flow-run-audit):
+#   * analyze reads with the repo map, quotes no unverified API (`verify:`),
+#     does not split work that touches the same files;
+#   * code runs the narrow test target + fmt + check/clippy, commits with
+#     WARP_VERSION_SKIP=1;
+#   * review is strictly read-only (flow-review agent) and reports findings;
+#     anything it finds returns to code through `verdict_changes`;
+#   * fix-gates has its own skill; merge is one squash commit per task with the
+#     issue record folded in (no `flow: record` / `flow: resolve` commits);
+#   * summary is off; approve-result still guards cleanup (ADR-0021);
+#   * every harness step runs in the isolated opencode-v2-flow profile, and the
+#     provider is OpenKodo.
+
+# ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
 [[step]]
 id = "analyze"
 kind = "harness"
 enabled = true
 skill = "analyze"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "high"
 produces = "spec.md"
 per_task = false
 push = false
 
+# HITL #1: spec/plan onayı
 [[step]]
 id = "approve-plan"
 kind = "question"
@@ -27,17 +42,20 @@ to = "analyze"
 when = "answer_no"
 max = 2
 
+# ═══ 2. İMPLEMENTASYON ════════════════════════════════════════════════════
 [[step]]
 id = "code"
 kind = "harness"
 enabled = true
 skill = "code"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "low"
 per_task = true
 push = false
 
+# ═══ 3. DETERMİNİSTİK KAPILAR (ucuz, LLM'den ÖNCE) ═════════════════════════
+# Sıra: en hızlı fail eden en başta (version → fmt → clippy → test).
 [[step]]
 id = "version"
 kind = "gate"
@@ -102,16 +120,20 @@ to = "code"
 when = "gate_failed"
 max = 2
 
+# ═══ 4. AI REVIEW (sadece tüm kapılar yeşilse çalışır) ══════════════════════
+# reviewer_read_only varsayılan açık: review adımı opencode-v2-flow
+# profilindeki salt-okunur `flow-review` ajanıyla çalışır; kaynak kodda
+# edit/write yoktur, yalnız .scratch/ altındaki review artefaktını yazar.
 [[step]]
 id = "review"
 kind = "harness"
 enabled = true
 skill = "review"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "high"
-depends_on = ["test"]
 produces = "review.md"
+depends_on = ["test"]
 per_task = true
 push = false
 
@@ -120,6 +142,7 @@ to = "code"
 when = "verdict_changes"
 max = 3
 
+# ═══ 5. VERSİYON + MERGE ══════════════════════════════════════════════════
 [[step]]
 id = "bump"
 kind = "gate"
@@ -130,6 +153,7 @@ timeout_secs = 300
 per_task = false
 push = false
 
+# rev 5: merge tek squash commit'i (görev başına bir commit, defter içinde).
 [[step]]
 id = "merge"
 kind = "merge"
@@ -145,8 +169,8 @@ id = "resolve-conflict"
 kind = "harness"
 enabled = true
 skill = "merge-conflict"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "high"
 depends_on = ["merge"]
 per_task = true
@@ -156,21 +180,24 @@ push = false
 id = "fix-gates"
 kind = "harness"
 enabled = true
-skill = "code"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+skill = "fix-gates"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
 
+# ═══ 6. SON İNSAN ONAYI ═══════════════════════════════════════════════════
+# rev 5: summary kapalı; approve-result merge sonrasında koşar (kapalı
+# bağımlılık düzleştirilir) ve cleanup'ı o korur (ADR-0021).
 [[step]]
 id = "summary"
 kind = "harness"
-enabled = true
+enabled = false
 skill = "summary"
-harness = "opencode-v2"
-model = "opencode-go/deepseek-v4.1-flash"
+harness = "opencode-v2-flow"
+model = "openkodo/deepseek-v4.1-flash-1214"
 effort = "high"
 depends_on = ["merge"]
 produces = "summary.md"
@@ -189,6 +216,8 @@ push = false
 id = "cleanup"
 kind = "cleanup"
 enabled = true
-depends_on = ["approve-result"]
+depends_on = [
+    "approve-result",
+]
 per_task = false
 push = false
