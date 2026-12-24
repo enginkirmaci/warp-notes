@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 5
+revision = 6
 max_parallel = 2
 
 # rev 5 — the audit-driven flow (see warp-flow reports/flow-run-audit):
@@ -76,7 +76,7 @@ max = 1
 id = "fmt"
 kind = "gate"
 enabled = true
-command = "cargo fmt --all --check"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo fmt --all --check"
 cwd = "."
 timeout_secs = 300
 depends_on = ["version"]
@@ -92,7 +92,7 @@ max = 1
 id = "clippy"
 kind = "gate"
 enabled = true
-command = "cargo clippy --locked --all-targets -- -D warnings"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo clippy --locked --all-targets -- -D warnings"
 cwd = "."
 timeout_secs = 1800
 depends_on = ["fmt"]
@@ -108,7 +108,7 @@ max = 2
 id = "test"
 kind = "gate"
 enabled = true
-command = "cargo test --locked"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo test --locked"
 cwd = "."
 timeout_secs = 1800
 depends_on = ["clippy"]
@@ -188,17 +188,15 @@ depends_on = ["merge"]
 per_task = true
 push = false
 
-# ═══ 6. SON İNSAN ONAYI ═══════════════════════════════════════════════════
-# rev 5: summary kapalı; approve-result merge sonrasında koşar (kapalı
-# bağımlılık düzleştirilir) ve cleanup'ı o korur (ADR-0021).
+# ═══ 6. ÖZET + SON İNSAN ONAYI ════════════════════════════════════════════
+# rev 6: summary.md motorun deterministik kapanış raporu (model çağrısı yok:
+# spec başlığı/risk, görevler ve merge commit'leri, değişen dosyalar, gate
+# kanıtı, review verdict'leri, onarımlar, sorular ve deneme sayıları).
+# approve-result raporu onaylar; cleanup'ı o korur (ADR-0021).
 [[step]]
 id = "summary"
-kind = "harness"
-enabled = false
-skill = "summary"
-harness = "opencode-v2-flow"
-model = "openkodo/deepseek-v4.1-flash-1214"
-effort = "high"
+kind = "summary"
+enabled = true
 depends_on = ["merge"]
 produces = "summary.md"
 per_task = false
