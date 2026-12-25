@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 7
+revision = 8
 max_parallel = 2
 
 # rev 5 — the audit-driven flow (see warp-flow reports/flow-run-audit):
@@ -8,13 +8,13 @@ max_parallel = 2
 #     does not split work that touches the same files;
 #   * code runs the narrow test target + fmt + check/clippy, commits with
 #     WARP_VERSION_SKIP=1;
-#   * review is strictly read-only (flow-review agent) and reports findings;
-#     anything it finds returns to code through `verdict_changes`;
+#   * review reports findings; anything it finds returns to code through
+#     `verdict_changes`;
 #   * fix-gates has its own skill; merge is one squash commit per task with the
 #     issue record folded in (no `flow: record` / `flow: resolve` commits);
 #   * summary is off; approve-result still guards cleanup (ADR-0021);
-#   * every harness step runs in the isolated opencode-v2-flow profile, and the
-#     provider is OpenKodo.
+#   * every harness step runs on the `opencode-v2` harness, and the provider is
+#     CommandCode.
 
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
 [[step]]
@@ -22,7 +22,7 @@ id = "analyze"
 kind = "harness"
 enabled = true
 skill = "analyze"
-harness = "opencode-v2-flow"
+harness = "opencode-v2"
 model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 produces = "spec.md"
@@ -48,7 +48,7 @@ id = "code"
 kind = "harness"
 enabled = true
 skill = "code"
-harness = "opencode-v2-flow"
+harness = "opencode-v2"
 model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "low"
 per_task = true
@@ -121,15 +121,14 @@ when = "gate_failed"
 max = 2
 
 # ═══ 4. AI REVIEW (sadece tüm kapılar yeşilse çalışır) ══════════════════════
-# reviewer_read_only varsayılan açık: review adımı opencode-v2-flow
-# profilindeki salt-okunur `flow-review` ajanıyla çalışır; kaynak kodda
-# edit/write yoktur, yalnız .scratch/ altındaki review artefaktını yazar.
+# review adımı opencode-v2 üzerinde, adımın bildirdiği harness ve ajanla
+# çalışır; ayrı bir akış profili/read-only ajanı yoktur.
 [[step]]
 id = "review"
 kind = "harness"
 enabled = true
 skill = "review"
-harness = "opencode-v2-flow"
+harness = "opencode-v2"
 model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 produces = "review.md"
@@ -169,7 +168,7 @@ id = "resolve-conflict"
 kind = "harness"
 enabled = true
 skill = "merge-conflict"
-harness = "opencode-v2-flow"
+harness = "opencode-v2"
 model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]
@@ -181,7 +180,7 @@ id = "fix-gates"
 kind = "harness"
 enabled = true
 skill = "fix-gates"
-harness = "opencode-v2-flow"
+harness = "opencode-v2"
 model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]
