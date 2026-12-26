@@ -1,7 +1,7 @@
 schema = 1
 agent = "warp-flow-warp-notes-implement-8c5d7a"
 flow = "implement"
-revision = 9
+revision = 10
 base = "warp-flow@1"
 steps = [
     "analyze",
@@ -10,7 +10,7 @@ steps = [
     "resolve-conflict",
     "fix-gates",
 ]
-skills = []
+skills = ["*"]
 
 [capabilities]
 web = false
