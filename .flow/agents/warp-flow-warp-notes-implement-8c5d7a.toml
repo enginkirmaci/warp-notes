@@ -1,0 +1,21 @@
+schema = 1
+agent = "warp-flow-warp-notes-implement-8c5d7a"
+flow = "implement"
+revision = 9
+base = "warp-flow@1"
+steps = [
+    "analyze",
+    "code",
+    "review",
+    "resolve-conflict",
+    "fix-gates",
+]
+skills = []
+
+[capabilities]
+web = false
+subagents = false
+workflow = false
+plan_mode = false
+plugins = false
+present = false
