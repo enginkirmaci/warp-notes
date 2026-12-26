@@ -1138,6 +1138,9 @@ impl Render for NotesPage {
         }
         let page_focus = self.page_focus.clone();
         let mut root = div()
+            .id("notes-page")
+            .role(gpui::Role::Application)
+            .aria_label("Warp Notes")
             .size_full()
             .flex()
             .flex_col()

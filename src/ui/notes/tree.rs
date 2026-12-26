@@ -282,6 +282,8 @@ impl NotesPage {
         let tree = shell::list_pane(self.prefs.list_width)
             .id("notes-sidebar")
             .debug_selector(|| "notes-sidebar".into())
+            .role(gpui::Role::Tree)
+            .aria_label("Notes")
             .track_focus(&tree_focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.handle_tree_key(event, window, cx);
@@ -740,6 +742,8 @@ impl NotesPage {
         let mut row = div()
             .id("notes-tag-chips")
             .debug_selector(|| "notes-tag-chips".into())
+            .role(gpui::Role::Toolbar)
+            .aria_label("Tags")
             .track_focus(&tag_focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.handle_tag_key(event, window, cx);
@@ -856,6 +860,8 @@ impl NotesPage {
         let pane = div()
             .id("notes-pinned-pane")
             .debug_selector(|| "notes-pinned-pane".into())
+            .role(gpui::Role::Tree)
+            .aria_label("Pinned notes")
             .flex_1()
             .min_h_0()
             .w_full()
