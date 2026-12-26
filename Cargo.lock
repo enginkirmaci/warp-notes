@@ -7963,7 +7963,7 @@ dependencies = [
 
 [[package]]
 name = "warp-notes"
-version = "0.1.81"
+version = "0.1.82"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7985,7 +7985,7 @@ dependencies = [
 [[package]]
 name = "warpui-kit-build"
 version = "0.2.225"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.226#a171a7bce099909a5b4270befb52aa0a1e1313dd"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "winresource",
 ]
@@ -7993,7 +7993,7 @@ dependencies = [
 [[package]]
 name = "warpui-kit-core"
 version = "0.2.226"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.226#a171a7bce099909a5b4270befb52aa0a1e1313dd"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8009,7 +8009,7 @@ dependencies = [
 [[package]]
 name = "warpui-kit-diff"
 version = "0.2.225"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.226#a171a7bce099909a5b4270befb52aa0a1e1313dd"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -8021,8 +8021,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.226"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.226#a171a7bce099909a5b4270befb52aa0a1e1313dd"
+version = "0.2.227"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8037,7 +8037,7 @@ dependencies = [
 [[package]]
 name = "warpui-kit-platform"
 version = "0.2.226"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.226#a171a7bce099909a5b4270befb52aa0a1e1313dd"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.227#72e78133577ede9da561137dde31ed0316ee07a0"
 dependencies = [
  "anyhow",
  "gpui",

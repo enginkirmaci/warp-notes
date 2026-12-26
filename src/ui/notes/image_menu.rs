@@ -36,8 +36,13 @@ pub(super) struct ImageMenu {
     pub(super) y: f32,
 }
 
-/// Resolves a local Markdown image source the way the kit's image store does.
-pub(super) fn resolve_image_path(note_path: &Path, src: &str) -> Option<PathBuf> {
+/// Resolves a local Markdown image source the way the kit's image store does:
+/// beside the note, in its `assets` folder, or under the note store's root.
+pub(super) fn resolve_image_path(
+    note_path: &Path,
+    src: &str,
+    asset_root: Option<&Path>,
+) -> Option<PathBuf> {
     if src.starts_with("http://") || src.starts_with("https://") {
         return None;
     }
@@ -47,7 +52,15 @@ pub(super) fn resolve_image_path(note_path: &Path, src: &str) -> Option<PathBuf>
         vec![plain.to_path_buf()]
     } else {
         let note_dir = note_path.parent()?;
-        vec![note_dir.join(plain), note_dir.join("assets").join(plain)]
+        let mut candidates = Vec::new();
+        for root in [Some(note_dir), asset_root].into_iter().flatten() {
+            for path in [root.join(plain), root.join("assets").join(plain)] {
+                if !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+        }
+        candidates
     };
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -212,7 +225,8 @@ impl NotesPage {
                 };
                 let block = matches!(line.kind, LiveLineKind::Paragraph)
                     && whole.as_ref() == Some(&object.range);
-                let Some(path) = resolve_image_path(&note, src) else {
+                let Some(path) = resolve_image_path(&note, src, Some(self.store_root.as_path()))
+                else {
                     continue;
                 };
                 let resource: Resource = Resource::Path(path.clone().into());
@@ -426,26 +440,50 @@ mod tests {
         std::fs::write(dir.join("assets/shot image.png"), b"x").unwrap();
 
         assert_eq!(
-            resolve_image_path(&note, "plain.png"),
+            resolve_image_path(&note, "plain.png", None),
             Some(dir.join("plain.png"))
         );
         assert_eq!(
-            resolve_image_path(&note, "assets/shot%20image.png"),
+            resolve_image_path(&note, "assets/shot%20image.png", None),
             Some(dir.join("assets/shot image.png"))
         );
         assert_eq!(
-            resolve_image_path(&note, "shot%20image.png"),
+            resolve_image_path(&note, "shot%20image.png", None),
             Some(dir.join("assets/shot image.png"))
         );
         assert_eq!(
-            resolve_image_path(&note, dir.join("plain.png").to_str().unwrap()),
+            resolve_image_path(&note, dir.join("plain.png").to_str().unwrap(), None),
             Some(dir.join("plain.png"))
         );
-        assert_eq!(resolve_image_path(&note, "https://example.com/a.png"), None);
-        assert_eq!(resolve_image_path(&note, "http://example.com/a.png"), None);
-        assert_eq!(resolve_image_path(&note, "missing.png"), None);
+        assert_eq!(
+            resolve_image_path(&note, "https://example.com/a.png", None),
+            None
+        );
+        assert_eq!(
+            resolve_image_path(&note, "http://example.com/a.png", None),
+            None
+        );
+        assert_eq!(resolve_image_path(&note, "missing.png", None), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_below_a_subfolder_resolves_an_attachment_at_the_store_root() {
+        let store = scratch_dir("vault-root");
+        let note_dir = store.join("projects").join("warp-station");
+        std::fs::create_dir_all(&note_dir).unwrap();
+        let note = note_dir.join("To Do.md");
+        std::fs::write(&note, "").unwrap();
+        let image = store.join("Pasted image 20261222145909.jpg");
+        std::fs::write(&image, b"x").unwrap();
+
+        assert_eq!(
+            resolve_image_path(&note, "Pasted image 20261222145909.jpg", Some(&store)),
+            Some(image)
+        );
+
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     #[test]

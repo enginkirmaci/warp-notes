@@ -228,6 +228,7 @@ impl NotesPage {
         self.prefs.save();
         self.editor.update(cx, |state, cx| {
             state.set_base_dir(folder, cx);
+            state.set_asset_root(Some(self.store_root.clone()), cx);
             state.set_value(content, window, cx);
             state.focus(window, cx);
         });

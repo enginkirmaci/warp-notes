@@ -1113,6 +1113,81 @@ fn right_clicking_a_rendered_block_image_copies_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_vault_root_embed_renders_and_offers_its_image_menu(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-vault-root-image");
+    let notes = home.join("notes");
+    let alpha = notes.join("projects/alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    // Obsidian keeps pasted attachments at the vault root by default; the
+    // note itself lives in a nested project folder.
+    std::fs::write(notes.join("Pasted image 20261222145909.png"), PNG_BYTES).unwrap();
+    let note = alpha.join("To Do.md");
+    std::fs::write(
+        &note,
+        "# Note\n\n- [ ] merge editor ![[Pasted image 20261222145909.png|80x40]] end\n\nplain line\n",
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(notes.clone()),
+            repo_scope: Some("alpha".into()),
+            open_note: Some(note.clone()),
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let editor = page.read_with(cx, |page, _| page.editor_handle().clone());
+    cx.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    for _ in 0..3 {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    }
+
+    let value = page.read_with(cx, |page, cx| page.editor_value(cx));
+    let markdown = "![[Pasted image 20261222145909.png|80x40]]";
+    let image_offset = value
+        .find(markdown)
+        .expect("the embed source is in the note");
+    let image_bounds = editor
+        .read_with(cx, |state, _| {
+            state.range_to_bounds(&(image_offset..image_offset + markdown.len()))
+        })
+        .expect("the inline image is laid out");
+    let row_bottom = image_bounds.origin.y + image_bounds.size.height;
+    let image_center = Point::new(
+        image_bounds.origin.x + px(40.),
+        row_bottom - px(40.) + px(20.),
+    );
+
+    cx.simulate_mouse_down(image_center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(image_center, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        bounds(cx, "image-menu").is_some(),
+        "a bare embed at the vault root renders as an image"
+    );
+    click(cx, "image-menu-copy-image");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as image writes the clipboard");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.bytes, PNG_BYTES, "the vault-root file's own bytes");
+        }
+        other => panic!("expected an image entry, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
 fn right_clicking_an_inline_image_opens_its_menu(cx: &mut TestAppContext) {
     let _guard = hold_home();
     cx.update(gpui_kit::init);
