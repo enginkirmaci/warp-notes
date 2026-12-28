@@ -9,10 +9,16 @@ only the app-specific facts. The user-facing description is in
 One crate, `warp-notes`. `src/lib.rs` is the probe boundary (the probes build
 the real `NotesPage`); the binary is a thin bootstrap.
 
+The app builds on Linux and Windows: Windows uses native folder opening
+(`explorer`) and the release binary uses the Windows GUI subsystem; its release
+publishes a Linux tarball and a Windows portable ZIP. `.github/workflows/ci.yml`
+calls the shared gate without `windows: true`, so the CI gate runs on Linux
+only and the Windows build is not verified there.
+
 ## Launch contract
 
 ```text
-warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
+warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>] [-V|--version]
 ```
 
 - `--store` — the store root, default `~/notes`.
@@ -22,6 +28,8 @@ warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
   remembered scope (Warp Station's titlebar sends it).
 - `--note` — open that note right away. It must stay inside the store, and a
   relative path may not traverse with `..`.
+- `--version`, `-V` — print the support version line and exit before logging
+  or opening the window.
 - Unknown args are ignored so a stale shortcut never blocks the window.
 - **Multi-instance is free**: every launch opens its own window, and the window
   outlives Warp Station.
@@ -122,7 +130,8 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   toast and nothing else breaks.
 - Text size and palette come from `~/.warp/ui.json` through
   `warpui-kit-core`; this app stores neither and its accent follows the live
-  ramp. Do not add a second accent picker. Reduce motion is local to `UiPrefs`.
+  ramp. Do not add a second accent picker. Reduce motion is stored in `UiPrefs`;
+  the effective state also honors the system's reduced-motion preference.
 - The About list fills itself by spawning `<binary> --version` per sibling at a
   two-second deadline, so a sibling that boots a window would flash on every
   start.
@@ -292,7 +301,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   hand and never touches the disk. The pinned scope keeps pin order and is
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
-  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,link_completion,slash_menu,tabs,dialogs,`
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,ai,image_menu,link_completion,slash_menu,tabs,dialogs,`
   `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
   and `src/ui/notes/titlebar/` is a directory module of its own
   (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the

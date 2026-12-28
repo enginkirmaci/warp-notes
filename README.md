@@ -19,8 +19,12 @@ cargo run            # debug build
 cargo test           # unit tests and headless UI probes
 ```
 
-The first build fetches GPUI from the zed git repository and takes a while. It
-needs the usual Wayland/Vulkan development packages.
+On Linux, the first build downloads the pinned GPUI crates (`gpui` and
+`gpui_platform` `=0.3.0`) from crates.io plus the `warpui-kit-*` crates from
+the warp-suite git repository, and takes a while; it needs the usual
+Wayland/Vulkan development packages. On Windows, build with
+`cargo build --release` and run `target\release\warp-notes.exe` (the release
+binary uses the Windows GUI subsystem).
 
 ## Workflow
 
@@ -67,8 +71,8 @@ result approval before cleanup removes the task branches.
   opens (or creates) `<scope>/journal/YYYY-MM-DD.md` — never rewriting a day
   you already wrote into.
 - **Your parked text is reachable**: a note that conflicted leaves the buffer
-  in the app's own recovery folder, and Settings → Recovered buffers lists
-  what is there, with a read-only preview so you can copy it back.
+  in the app's own recovery folder, and Settings → General → Recovered buffers
+  lists what is there, with a read-only preview so you can copy it back.
 - **Keyboard-first**: `Ctrl+Shift+E` focuses the tree, `Ctrl+P` quick-opens any
   note (every match, not a short list) and offers one explicit Create row for
   an unmatched name in the folder `Ctrl+N` would use; `Ctrl+Enter` opens the
@@ -117,15 +121,16 @@ result approval before cleanup removes the task branches.
 ## Launch contract
 
 ```
-warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>]
+warp-notes [--store <path>] [--repo <name>] [--root] [--note <path>] [-V|--version]
 ```
 
 | Flag | What it does |
 | --- | --- |
 | `--store` | the notes store root; defaults to `~/notes` or the path saved in Settings. Warp Station passes its resolved `notes_store_path` and wins over the local field; the path is remembered for the next bare launch when it exists. |
 | `--repo` | pins the tree to one repository's folder under `projects/` |
-| `--root` | opens the whole store outright, beating a `--repo` pin |
-| `--note` | opens that note right away (absolute, or store-relative) |
+| `--root` | opens the whole store outright, beating a `--repo` pin and the remembered scope (clearing the remembered scope, so the next bare launch stays at the root) |
+| `--note` | opens that note right away (absolute, or store-relative; it must stay inside the store, and a relative path may not traverse with `..`) |
+| `--version`, `-V` | prints the support version line and exits before opening a window |
 
 Multi-instance is free: every launch opens its own window.
 

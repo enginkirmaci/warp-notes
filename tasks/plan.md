@@ -34,7 +34,8 @@ where the behavior is testable, and each package ends with the full gate.
 - The chip row is its own keyboard pane; tree verbs never act on a cursor the
   drawn scope does not contain.
 - While a modal overlay owns the screen, the root handler does not run global
-  chords; the toast layer paints above every overlay.
+  chords; the toast layer paints above a modal card's scrim but stays below a
+  popover menu.
 - Search clears its hits when the term changes and programmatic clears bump
   the generation, so an in-flight walk can never repopulate a cleared field.
 - New-tab opens through quick open and search use the same pin-drop/tree-reveal
@@ -66,8 +67,8 @@ where the behavior is testable, and each package ends with the full gate.
 - [x] Task 6: Empty whole-store window offers the create controls again.
 - [x] Task 7: Focus stays on a rendered surface after section/list/tab/last
   modal changes; Ctrl+Shift+E reveals a hidden list.
-- [x] Task 8: Modal overlays gate global chords; toasts render above overlays;
-  Escape closes a lingering search popup.
+- [x] Task 8: Modal overlays gate global chords; toasts render above a modal
+  card's scrim but below popover menus; Escape closes a lingering search popup.
 - [x] Task 9: Search clears stale hits and cancels in-flight walks on every
   clear; new-tab opens drop an outside pin; scope chip resets on pin drop.
 - [x] Checkpoint 2: full gate and interaction probes.
@@ -81,6 +82,14 @@ where the behavior is testable, and each package ends with the full gate.
   buttons expose an accessibility action; symlinked note cap and search cap
   false-positive corrected; reduce-motion copy completed.
 - [x] Checkpoint 3: full gate, grep, final live smoke.
+
+### Follow-up
+- [x] Task 13: Shift+F10 row menus in the tree and pinned list anchor to the
+  cursor row's bottom-left; pointer-opened menus keep the pointer position
+  (`tasks/todo.md` Task 13; probes
+  `shift_f10_opens_the_cursor_rows_actions` and
+  `shift_f10_opens_the_row_menu_in_the_pinned_scope` in
+  `tests/notes_probe.rs`).
 
 ## Risks and Mitigations
 
@@ -96,6 +105,6 @@ where the behavior is testable, and each package ends with the full gate.
 
 None blocking. The rename/move destination race was not in the recommended
 package summary and stays listed as the remaining audit finding. The
-Shift+F10 menu anchoring was completed afterward: keyboard-opened row menus
-now use the cursor row's bounds, while pointer-opened menus keep the pointer
-position.
+Shift+F10 menu anchoring was completed afterward as Task 13 in the Task List
+above: keyboard-opened row menus now use the cursor row's bounds, while
+pointer-opened menus keep the pointer position.
