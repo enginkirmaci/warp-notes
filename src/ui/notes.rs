@@ -330,17 +330,19 @@ pub struct NotesPage {
     rename_pending: Option<String>,
     expanded: std::collections::HashSet<PathBuf>,
     open_note: Option<PathBuf>,
-    /// Per-window tabs. The active tab mirrors `open_note`, `saved_text`,
-    /// `saved_meta` and `conflict`; the others keep their own baseline.
+    /// Open tabs. The active tab mirrors `open_note`, `saved_text`,
+    /// `saved_meta` and `conflict`; the others keep their own baseline. The
+    /// strip is persisted in `UiPrefs.open_tabs` and restored on bare/`--root`
+    /// launches.
     open_tabs: Vec<OpenTab>,
     active_tab: usize,
     /// The paths of the tabs this window closed, newest first, capped at
     /// `CLOSED_TAB_CAP` — what `Ctrl+Shift+T` reopens. Paths only: the text
     /// belongs to the tab that closed, and a reopened note reads the disk fresh,
     /// so an edit made meanwhile is not quietly overwritten with a stale buffer.
-    /// Per window and never persisted: the app deliberately does not restore a
-    /// tab set across launches (roadmap D1), so one window's closed tab is not
-    /// another window's.
+    /// Per window and never persisted (unlike `open_tabs`): one window's
+    /// closed-tab history is not another window's, and reopening a closed tab
+    /// after a relaunch is not promised.
     closed_tabs: Vec<PathBuf>,
     /// Back/forward history over the open sequence (Alt+Left/Right).
     history: Vec<PathBuf>,
@@ -976,6 +978,7 @@ impl NotesPage {
         // --note: the requested note opens right away, tree expanded to it.
         // Contained like every other store path — a stray --note must not
         // reach (or on save, overwrite) a file outside the store.
+        let restore_tab_strip = launch.open_note.is_none() && launch.repo_scope.is_none();
         if let Some(path) = launch.open_note {
             // A relative --note is store-relative by contract; with --repo
             // pinned, the natural reading is inside that repo's folder, so
@@ -1001,6 +1004,8 @@ impl NotesPage {
                     &format!("cannot open {}: {err}", path.display()),
                 ),
             }
+        } else if restore_tab_strip && page.restore_open_tabs(window, cx) {
+            // the whole saved strip came back, with its active tab loaded
         } else if let Some(relative) = page.prefs.open_note.clone() {
             // no note named on the command line: the last session's open note
             // comes back, so a restart continues where the user left off. A

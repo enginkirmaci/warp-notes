@@ -5,7 +5,7 @@
 
 use warp_notes::theme;
 use warp_notes::ui::notes::{Launch, NotesPage};
-use warp_notes::ui_prefs::set_prefs_file_for_probe;
+use warp_notes::ui_prefs::{UiPrefs, set_prefs_file_for_probe};
 
 use gpui::{
     AppContext, Bounds, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
@@ -14507,4 +14507,373 @@ mod ai_rewrite_probe {
         );
         let _ = std::fs::remove_dir_all(&probe.home);
     }
+}
+
+fn bare_launch(store: &std::path::Path) -> Launch {
+    Launch {
+        store_root: Some(store.to_path_buf()),
+        repo_scope: None,
+        open_note: None,
+        whole_store: false,
+    }
+}
+
+#[gpui::test]
+fn open_tabs_survive_a_relaunch(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-open-tabs-relaunch");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let note = alpha.join("note.md");
+    let task = alpha.join("task.md");
+    let list = alpha.join("list.md");
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // mixed preview (note.md) and kept (task.md, list.md) tabs, with the
+    // middle tab left active
+    open_three_tabs(cx);
+    click(cx, "note-tab-1");
+    assert_eq!(UiPrefs::load().open_tabs.len(), 3);
+
+    let (handle2, page2) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), task.clone(), list.clone()]
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.active_tab_for_probe()),
+        1
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.open_note_path()),
+        Some(task.clone())
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.preview_tabs_for_probe()),
+        vec![false, false, false],
+        "restored tabs are all kept tabs, never previews"
+    );
+
+    // `--root` (whole_store) launches restore the strip too
+    let (handle3, page3) = open_page(
+        cx,
+        Launch {
+            whole_store: true,
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle3.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page3.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note, task, list]
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn closed_and_trashed_tabs_stay_closed_after_relaunch(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-closed-tabs-relaunch");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let task = alpha.join("task.md");
+    let list = alpha.join("list.md");
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    open_three_tabs(cx);
+    click(cx, "note-tab-close-0");
+    assert_eq!(
+        UiPrefs::load().open_tabs,
+        vec!["projects/alpha/task.md", "projects/alpha/list.md"]
+    );
+
+    // close a non-active tab: it stays closed on relaunch
+    let (handle2, page2) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![task.clone(), list.clone()]
+    );
+
+    // trashing an active open tab also removes it from the saved strip
+    click(cx, "note-tab-0");
+    trash_open_note(cx);
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![list.clone()]
+    );
+    assert_eq!(
+        UiPrefs::load().open_tabs,
+        vec!["projects/alpha/list.md"],
+        "trashed tab's path is dropped from the persisted strip"
+    );
+    let (handle3, page3) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle3.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page3.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![list]
+    );
+
+    // closing every remaining tab leaves neither tabs nor an active note
+    click(cx, "note-tab-close-0");
+    assert!(
+        page3
+            .read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    let (handle4, page4) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle4.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert!(
+        page4
+            .read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    assert_eq!(page4.read_with(cx, |page, _| page.open_note_path()), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn relaunch_skips_missing_saved_tabs_and_falls_back_sensibly(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-missing-tabs-relaunch");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let note = alpha.join("note.md");
+    let task = alpha.join("task.md");
+    let list = alpha.join("list.md");
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    open_three_tabs(cx);
+    click(cx, "note-tab-1");
+
+    // the active tab's file disappears, and a hand-edited entry escapes the store
+    std::fs::remove_file(&task).unwrap();
+    let mut prefs = UiPrefs::load();
+    prefs.open_tabs.push("../outside.md".into());
+    prefs.save();
+
+    let (handle2, page2) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![note.clone(), list.clone()]
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.active_tab_for_probe()),
+        1,
+        "when open_note is gone, the last surviving tab is active"
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.open_note_path()),
+        Some(list.clone())
+    );
+    assert_eq!(
+        UiPrefs::load().open_tabs,
+        vec!["projects/alpha/note.md", "projects/alpha/list.md"],
+        "dropped entries are pruned from prefs.open_tabs"
+    );
+
+    // and when nothing survives, no stale note opens either
+    let mut prefs = UiPrefs::load();
+    prefs.open_tabs = vec!["projects/alpha/task.md".into()];
+    prefs.open_note = Some("projects/alpha/task.md".into());
+    prefs.save();
+    let (handle3, page3) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle3.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert!(
+        page3
+            .read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    assert_eq!(page3.read_with(cx, |page, _| page.open_note_path()), None);
+    assert!(UiPrefs::load().open_tabs.is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn note_launch_does_not_restore_saved_tab_set(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-note-launch-tabs");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let beta = store.join("projects/beta/beta.md");
+    let list = alpha.join("list.md");
+
+    let (handle, _page) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    open_three_tabs(cx);
+
+    // --repo keeps its existing single-note fallback, not the saved strip
+    let (handle2, page2) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![list]
+    );
+
+    // --note opens only the requested note
+    let (handle3, page3) = open_page(
+        cx,
+        Launch {
+            open_note: Some(beta.clone()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle3.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page3.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![beta.clone()]
+    );
+    assert_eq!(
+        page3.read_with(cx, |page, _| page.open_note_path()),
+        Some(beta)
+    );
+
+    // switching store clears both open_tabs in memory and the saved list
+    let other_store = home.join("other-store");
+    cx.update(|window, cx| {
+        page3.update(cx, |page, cx| {
+            page.apply_store_path_for_probe(other_store.clone(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        page3
+            .read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    assert!(UiPrefs::load().open_tabs.is_empty());
+    assert_eq!(UiPrefs::load().open_note, None);
+
+    // the old store opened bare does not resurrect the cleared strip either
+    let (handle4, page4) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle4.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert!(
+        page4
+            .read_with(cx, |page, _| page.tab_paths_for_probe())
+            .is_empty()
+    );
+    assert_eq!(page4.read_with(cx, |page, _| page.open_note_path()), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn renaming_an_open_tab_updates_the_saved_tab_strip(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-rename-open-tab");
+    let store = home.join("notes");
+    let alpha = store.join("projects/alpha");
+    let note = alpha.join("note.md");
+    let renamed = alpha.join("renamed-note.md");
+
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            repo_scope: Some("alpha".into()),
+            ..bare_launch(&store)
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    open_three_tabs(cx);
+    click(cx, "note-tab-0");
+    cx.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.rename_through_prompt_for_probe(note.clone(), "renamed-note", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(renamed.is_file());
+    assert!(
+        UiPrefs::load()
+            .open_tabs
+            .contains(&"projects/alpha/renamed-note.md".to_string())
+    );
+    assert!(
+        !UiPrefs::load()
+            .open_tabs
+            .contains(&"projects/alpha/note.md".to_string())
+    );
+
+    let (handle2, page2) = open_page(cx, bare_launch(&store));
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    cx.run_until_parked();
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        vec![
+            renamed.clone(),
+            alpha.join("task.md"),
+            alpha.join("list.md")
+        ]
+    );
+    assert_eq!(
+        page2.read_with(cx, |page, _| page.open_note_path()),
+        Some(renamed)
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

@@ -89,6 +89,8 @@ impl NotesPage {
             if kept {
                 cx.notify();
             }
+            self.sync_open_tabs_pref();
+            self.prefs.save();
             return;
         }
         self.save_for_navigation(cx);
@@ -160,6 +162,7 @@ impl NotesPage {
                 }
             }
         }
+        self.sync_open_tabs_pref();
         self.remember_open_state(path, baseline, content, Some(meta), conflict, window, cx);
         if record_history {
             self.push_history(self.open_note.clone().unwrap_or_default());
@@ -290,6 +293,73 @@ impl NotesPage {
             tab.saved_meta = self.saved_meta;
             tab.conflict = self.conflict;
         }
+    }
+
+    /// Mirrors the live tab strip into the store-relative `open_tabs` pref.
+    /// Callers save `prefs` (or ride `remember_open_state`'s save).
+    pub(super) fn sync_open_tabs_pref(&mut self) {
+        self.prefs.open_tabs = self
+            .open_tabs
+            .iter()
+            .map(|tab| store_relative(&self.store_root, &tab.path))
+            .collect();
+    }
+
+    /// Rebuilds the saved tab strip from disk for a bare/`--root` launch.
+    /// Missing or escaping entries are pruned; the active tab is the saved
+    /// `open_note` when it survives, else the last restored tab. Returns
+    /// `false` when nothing survived so the caller's single-note fallback
+    /// runs instead.
+    pub(super) fn restore_open_tabs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut restored: Vec<OpenTab> = Vec::new();
+        for relative in &self.prefs.open_tabs {
+            let Ok(path) = notes_core::resolve_note_in_store(&self.store_root, Path::new(relative))
+            else {
+                continue;
+            };
+            if !path.is_file() || restored.iter().any(|tab| tab.path == path) {
+                continue;
+            }
+            let Ok((baseline, meta)) = notes_core::read_with_meta(&path) else {
+                continue;
+            };
+            restored.push(OpenTab {
+                path,
+                saved_text: baseline,
+                saved_meta: Some(meta),
+                conflict: false,
+                preview: false,
+                caret: 0,
+            });
+        }
+        if restored.is_empty() {
+            if !self.prefs.open_tabs.is_empty() {
+                self.prefs.open_tabs.clear();
+                self.prefs.save();
+            }
+            return false;
+        }
+        let active_tab = self
+            .prefs
+            .open_note
+            .as_ref()
+            .and_then(|open| {
+                restored
+                    .iter()
+                    .position(|tab| &store_relative(&self.store_root, &tab.path) == open)
+            })
+            .unwrap_or(restored.len() - 1);
+        let active_path = restored[active_tab].path.clone();
+        self.open_tabs = restored;
+        self.active_tab = active_tab;
+        self.sync_open_tabs_pref();
+        self.expand_to(&active_path);
+        self.load_active_tab(window, cx);
+        true
     }
 
     /// Remembers where the reader left the caret in the outgoing tab. Every
@@ -441,6 +511,8 @@ impl NotesPage {
                 self.active_tab -= 1;
             }
         }
+        self.sync_open_tabs_pref();
+        self.prefs.save();
         Some(path)
     }
 
@@ -689,6 +761,7 @@ impl NotesPage {
             .map(|path| rewrite_path(path, old, new));
         rewrite_pref_list(&mut self.prefs.recent, &self.store_root, old, new);
         rewrite_pref_list(&mut self.prefs.pinned, &self.store_root, old, new);
+        self.sync_open_tabs_pref();
         self.rebuild_pinned_set();
         self.prefs.save();
         self.remember_expanded();

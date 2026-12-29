@@ -31,6 +31,8 @@ pub const MIN_WINDOW_W: f32 = 640.;
 pub const MIN_WINDOW_H: f32 = 480.;
 const MAX_WINDOW_SIDE: i32 = 16_384;
 const MAX_ORIGIN: i32 = 65_536;
+/// A hand-edited `open_tabs` list is trimmed to a working tab strip's worth.
+const MAX_OPEN_TABS_PREF: usize = 50;
 
 /// A window rect in window pixels, the shape the suite's other windows
 /// remember (`warp-pomodoro`'s `bounds_full`). Integers keep the settings
@@ -82,6 +84,8 @@ pub struct UiPrefs {
     pub sort: String,
     /// The note that was open, relative to the notes store root.
     pub open_note: Option<String>,
+    /// The open tab strip in order, relative to the notes store root.
+    pub open_tabs: Vec<String>,
     /// The tree's expanded folders, relative to the notes store root.
     pub expanded: Vec<String>,
     /// Recently opened notes, newest first, relative to the store root.
@@ -111,6 +115,7 @@ impl Default for UiPrefs {
             settings_section: "general".into(),
             sort: "name".into(),
             open_note: None,
+            open_tabs: Vec::new(),
             expanded: Vec::new(),
             recent: Vec::new(),
             pinned: Vec::new(),
@@ -225,6 +230,7 @@ impl UiPrefs {
         // that is too long is trimmed here so the interactive refusal is the
         // only path a person can reach the cap through
         self.pinned = normalize_relative_list(self.pinned, crate::ui::notes::MAX_PINS);
+        self.open_tabs = normalize_relative_list(self.open_tabs, MAX_OPEN_TABS_PREF);
         self.store_path = self
             .store_path
             .map(|path| path.trim().to_string())
@@ -297,6 +303,7 @@ mod tests {
             settings_section: "appearance".into(),
             sort: "modified".into(),
             open_note: Some("alpha/note.md".into()),
+            open_tabs: vec!["alpha/note.md".into(), "alpha/other.md".into()],
             expanded: vec!["alpha".into(), "alpha/sub".into()],
             recent: vec!["alpha/note.md".into(), "beta/note.md".into()],
             pinned: vec!["alpha/note.md".into()],
@@ -319,6 +326,7 @@ mod tests {
         assert_eq!(parsed.settings_section, "appearance");
         assert_eq!(parsed.sort, "modified", "the tree's order round-trips");
         assert_eq!(parsed.open_note.as_deref(), Some("alpha/note.md"));
+        assert_eq!(parsed.open_tabs, vec!["alpha/note.md", "alpha/other.md"]);
         assert_eq!(parsed.expanded, vec!["alpha", "alpha/sub"]);
         assert_eq!(parsed.recent, vec!["alpha/note.md", "beta/note.md"]);
         assert_eq!(parsed.pinned, vec!["alpha/note.md"]);
@@ -343,6 +351,7 @@ mod tests {
         assert_eq!(sparse.section, "notes");
         assert_eq!(sparse.sort, "name", "a file without the key is name order");
         assert_eq!(sparse.open_note, None);
+        assert!(sparse.open_tabs.is_empty());
         assert!(
             sparse.desktop_notices,
             "a file written before the switch mirrors errors"
@@ -461,6 +470,27 @@ mod tests {
         .normalized();
         assert_eq!(prefs.recent, vec!["alpha/note.md"]);
         assert_eq!(prefs.pinned, vec!["beta/note.md"]);
+    }
+
+    #[test]
+    fn open_tabs_list_normalizes_dedupes_and_caps_at_fifty() {
+        let mut tabs = vec![
+            "alpha\\note.md".into(),
+            "alpha/note.md".into(),
+            " ../escape.md ".into(),
+            "/absolute/note.md".into(),
+            "  ".into(),
+        ];
+        tabs.extend((0..55).map(|i| format!("folder/tab-{i:02}.md")));
+        let prefs = UiPrefs {
+            open_tabs: tabs,
+            ..UiPrefs::default()
+        }
+        .normalized();
+        assert_eq!(prefs.open_tabs.len(), 50);
+        assert_eq!(prefs.open_tabs[0], "alpha/note.md");
+        assert_eq!(prefs.open_tabs[1], "folder/tab-00.md");
+        assert_eq!(prefs.open_tabs[49], "folder/tab-48.md");
     }
 
     /// A mangled file is the defaults, and a saved width outside the shell's

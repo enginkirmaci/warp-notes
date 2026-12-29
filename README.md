@@ -110,7 +110,8 @@ result approval before cleanup removes the task branches.
 - **Tabs** under the titlebar: a single click previews, a double click keeps,
   and a middle click opens a note in a tab of its own. `Ctrl+Shift+T` reopens
   the tab you just closed (one window's last ten), and a tab comes back to the
-  caret it was left at.
+  caret it was left at. Open tabs and the active tab reopen on launch (except
+  `--note` and `--repo` launches, which open only what they name).
 - **A window that stays put**: it reopens where you left it, at the size you
   left it.
 - **Errors can reach the desktop**: while the window is not focused, a save

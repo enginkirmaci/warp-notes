@@ -1,0 +1,5 @@
+version: 0.1.86 -> 0.1.87
+version: 0.1.87 is consistent
+[main 9ab765f] build: bump to 0.1.87
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+bump: 0.1.86 -> 0.1.87 (9ab765f)

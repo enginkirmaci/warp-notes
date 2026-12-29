@@ -135,10 +135,15 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 - The About list fills itself by spawning `<binary> --version` per sibling at a
   two-second deadline, so a sibling that boots a window would flash on every
   start.
-- **Tabs are per window and not persisted**; only the active note is
-  remembered (`prefs.open_note`), so a `--note` or `--repo` launch never
-  restores a stale tab set into another window. Switching tabs parks the
-  buffer: the text and the caret travel, the undo stack does not.
+- **Open tabs persist and come back on relaunch**: the ordered store-relative
+  strip lives in `prefs.open_tabs` (capped at 50, normalized on load) and
+  `prefs.open_note` still names the active tab. Bare and `--root` launches
+  restore the surviving non-preview tabs and their active note; `--note` and
+  `--repo` launches never adopt that saved strip. Multi-instance writes stay
+  last-writer-wins in the shared settings file, `closed_tabs` (`Ctrl+Shift+T`)
+  stays per window and unpersisted, and `apply_store_path` clears `open_tabs`
+  with `open_note`. Switching tabs parks the buffer: the text and the caret
+  travel, the undo stack does not.
 - **Delete is immediate plus Undo**, not a confirmation dialog: the note goes
   to Trash and the toast offers Undo for eight seconds; the Trash card is the
   recovery surface.

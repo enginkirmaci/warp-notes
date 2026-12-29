@@ -629,6 +629,17 @@ impl NotesPage {
         self.store_root.clone()
     }
 
+    /// Switches the store through the settings path, for store-switch probes.
+    #[doc(hidden)]
+    pub fn apply_store_path_for_probe(
+        &mut self,
+        path: PathBuf,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.apply_store_path(path, window, cx);
+    }
+
     /// The editable store field.
     #[doc(hidden)]
     pub fn store_path_input_handle(&self) -> &Entity<InputState> {

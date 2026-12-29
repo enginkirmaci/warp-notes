@@ -551,6 +551,7 @@ impl NotesPage {
         self.prefs.notes_scope = None;
         self.prefs.store_path = Some(requested.display().to_string());
         self.prefs.open_note = None;
+        self.prefs.open_tabs = Vec::new();
         self.prefs
             .recent
             .retain(|relative| requested.join(relative).is_file());

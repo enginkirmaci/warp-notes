@@ -159,6 +159,7 @@ impl NotesPage {
                 };
                 self.prefs.pinned.retain(|entry| !under(entry));
                 self.prefs.recent.retain(|entry| !under(entry));
+                self.sync_open_tabs_pref();
                 self.prefs.save();
                 self.rebuild_pinned_set();
                 self.remember_expanded();
