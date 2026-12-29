@@ -6,7 +6,7 @@
 **Files:**
 **Base:** 20835db5cf3a3304c4c9382979b3b6e9c0c1bfa5
 **Branch:** agent/01-persist-open-tab-strip-and-restore-it-on-rela
-**Merged:** 8808aa2adb753394382f6a2d998cb183a38bd1e1
+**Merged:** 7da8c81f0a037020c9eec20e59cd227af6e1288a
 - src/ui_prefs.rs
 - src/ui/notes.rs
 - src/ui/notes/tabs.rs
