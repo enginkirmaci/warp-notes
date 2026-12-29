@@ -2,11 +2,11 @@
 issue: birden-fazla-acik-tablar-uygulama-yeniden-acilin
 workflow: feature-flow
 revision: 2
-pin_hash: 66073bffa58e8aacd7db64d8d94f29e10b149efba92c2684cba2603b2182e701
+pin_hash: ff9d5b7d8d5de7e00ce8cd515e5bb15e8aae2cc4a2d32969d24b09f766a2b225
 max_attempts: 3
 status: running
-started: 2026-12-29T05:43:47Z
-updated: 2026-12-29T05:43:47Z
+started: 2026-12-29T06:05:05Z
+updated: 2026-12-29T06:05:05Z
 ---
 # Run: feature-flow
 
