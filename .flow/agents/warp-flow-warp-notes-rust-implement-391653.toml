@@ -1,7 +1,7 @@
 schema = 1
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
-flow = "feature-flow"
-revision = 2
+agent = "warp-flow-warp-notes-rust-implement-391653"
+flow = "rust-implement"
+revision = 1
 base = "warp-flow@1"
 steps = [
     "analyze",
@@ -13,8 +13,8 @@ steps = [
 skills = ["*"]
 
 [capabilities]
-web = false
-subagents = false
+web = true
+subagents = true
 workflow = false
 plan_mode = false
 plugins = false

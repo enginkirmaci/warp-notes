@@ -1,0 +1,236 @@
+schema = 3
+name = "rust-implement"
+revision = 1
+max_parallel = 2
+
+# Yeni Rust implementasyon akışı: spec + plan, insan onayı, görev başına
+# uygulama, deterministik kapılar, AI review, sürüm artırma, yerel merge,
+# kapanış raporu, son insan onayı ve temizlik.
+# Adımlar opencode-v2 / commandcode/deepseek/deepseek-v4.1-flash üzerinde koşar;
+# agent alanı bırakılmadı, akışın kendi agent izolasyonunu Warp Flow atar.
+# Düşünme seviyesi role göre: planlama, review ve onarımlar high; kodlama low.
+# Dış skill'ler bilgisayarda kurulu Rust ve mühendislik skill'lerinden seçildi.
+
+# ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
+# analyze spec.md ve görev listesini üretir; plan bir kez insan onayına gider.
+# Yüksek efor: kapsam, risk ve görev ayrımı burada belirlenir.
+# Skill'ler: spec yazımı, görev bölme, Rust bağlamı ve kaynağa dayalı karar.
+[[step]]
+id = "analyze"
+kind = "harness"
+enabled = true
+skill = "analyze"
+skills = ["spec-driven-development", "planning-and-task-breakdown", "rust", "source-driven-development"]
+harness = "opencode-v2"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+produces = "spec.md"
+per_task = false
+push = false
+agent = "warp-flow-warp-notes-rust-implement-391653"
+
+# İnsan kapısı #1: planı onaylar ya da reddeder; ret analyze'a geri döner.
+[[step]]
+id = "approve-plan"
+kind = "question"
+enabled = true
+per_task = false
+push = false
+
+[[step.edges]]
+to = "analyze"
+when = "answer_no"
+max = 2
+
+# ═══ 2. İMPLEMENTASYON ════════════════════════════════════════════════════
+# code her görevi ayrı işler. Düşük efor yeter: plan hazır, iş Rust
+# alışkanlıkları ve test-önce döngüsüyle doğrudan uygulanır.
+[[step]]
+id = "code"
+kind = "harness"
+enabled = true
+skill = "code"
+skills = ["rust", "rust-best-practices", "test-driven-development", "incremental-implementation"]
+harness = "opencode-v2"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "low"
+per_task = true
+push = false
+agent = "warp-flow-warp-notes-rust-implement-391653"
+
+# ═══ 3. DETERMİNİSTİK KAPILAR ═════════════════════════════════════════════
+# En ucuz ve en hızlı fail eden en başta: sürüm tutarlılığı → format → clippy
+# → test. Komutlar depodaki doğrulanmış mevcut akıştan ve CI/script'lerden
+# alındı; reddedilen kapı görevi code'a geri yollar.
+[[step]]
+id = "version"
+kind = "gate"
+enabled = true
+command = "python3 scripts/version.py check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["code"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
+[[step]]
+id = "fmt"
+kind = "gate"
+enabled = true
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo fmt --all --check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["version"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
+[[step]]
+id = "clippy"
+kind = "gate"
+enabled = true
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo clippy --locked --all-targets -- -D warnings"
+cwd = "."
+timeout_secs = 1800
+depends_on = ["fmt"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 2
+
+[[step]]
+id = "test"
+kind = "gate"
+enabled = true
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo test --locked"
+cwd = "."
+timeout_secs = 1800
+depends_on = ["clippy"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 2
+
+# ═══ 4. AI REVIEW (tüm kapılar yeşilse çalışır) ═══════════════════════════
+# Yüksek efor ve Rust inceleme skill'leri: diff kalite, idiomatik Rust,
+# güvenlik ve sadeleştirme açılarından denetlenir. Bulgu çıkarsa görev code'a
+# döner; döngü bütçesi en fazla 3'tür.
+[[step]]
+id = "review"
+kind = "harness"
+enabled = true
+skill = "review"
+skills = ["code-review-and-quality", "rust-review", "rust-best-practices", "rust"]
+harness = "opencode-v2"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+produces = "review.md"
+depends_on = ["test"]
+per_task = true
+push = false
+agent = "warp-flow-warp-notes-rust-implement-391653"
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 3
+
+# ═══ 5. SÜRÜM + MERGE ═════════════════════════════════════════════════════
+# bump, deponun kendi sürüm betiğini çağıran kapıdır; main'e commit atar ve
+# merge öncesi tüm üst adımları bekler. merge yereldir, push yoktur; çatışma
+# resolve-conflict'e, kırmızı kapı fix-gates'e gider.
+[[step]]
+id = "bump"
+kind = "gate"
+enabled = true
+command = "python3 scripts/bump.py"
+cwd = "."
+timeout_secs = 300
+per_task = false
+push = false
+
+[[step]]
+id = "merge"
+kind = "merge"
+enabled = true
+per_task = true
+mode = "local"
+push = false
+on_conflict = "resolve-conflict"
+on_gate_failed = "fix-gates"
+
+# Çatışma çözümü yüksek efor ister: git akışı ve Rust bilgisi birlikte gerekir.
+[[step]]
+id = "resolve-conflict"
+kind = "harness"
+enabled = true
+skill = "merge-conflict"
+skills = ["git-workflow-and-versioning", "rust", "rust-best-practices"]
+harness = "opencode-v2"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+depends_on = ["merge"]
+per_task = true
+push = false
+agent = "warp-flow-warp-notes-rust-implement-391653"
+
+# Kapı onarımı kök nedeni bulmayı gerektirir: hata ayıklama + Rust kuralları.
+[[step]]
+id = "fix-gates"
+kind = "harness"
+enabled = true
+skill = "fix-gates"
+skills = ["debugging-and-error-recovery", "rust", "rust-best-practices"]
+harness = "opencode-v2"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+depends_on = ["merge"]
+per_task = true
+push = false
+agent = "warp-flow-warp-notes-rust-implement-391653"
+
+# ═══ 6. ÖZET + SON İNSAN ONAYI ════════════════════════════════════════════
+# summary motorun deterministik kapanış raporudur (model çağrısı yok).
+# approve-result raporu onaylar; "hayır" için giden kenar yoktur, iş zaten
+# main'dedir. cleanup yalnızca bu onaydan sonra çalışır.
+[[step]]
+id = "summary"
+kind = "summary"
+enabled = true
+depends_on = ["merge"]
+produces = "summary.md"
+per_task = false
+push = false
+
+[[step]]
+id = "approve-result"
+kind = "question"
+enabled = true
+depends_on = ["summary"]
+per_task = false
+push = false
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+enabled = true
+depends_on = [
+    "approve-result",
+]
+per_task = false
+push = false

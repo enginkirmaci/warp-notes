@@ -1,6 +1,6 @@
 schema = 3
-name = "feature-flow"
-revision = 2
+name = "rust-implement"
+revision = 1
 max_parallel = 2
 
 [[step]]
@@ -8,10 +8,16 @@ id = "analyze"
 kind = "harness"
 enabled = true
 skill = "analyze"
+skills = [
+    "spec-driven-development",
+    "planning-and-task-breakdown",
+    "rust",
+    "source-driven-development",
+]
 harness = "opencode-v2"
-model = "opencode-go/kimi-k3.2-flash"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "high"
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
+agent = "warp-flow-warp-notes-rust-implement-391653"
 produces = "spec.md"
 per_task = false
 push = false
@@ -33,10 +39,16 @@ id = "code"
 kind = "harness"
 enabled = true
 skill = "code"
+skills = [
+    "rust",
+    "rust-best-practices",
+    "test-driven-development",
+    "incremental-implementation",
+]
 harness = "opencode-v2"
-model = "opencode-go/kimi-k3.2-flash"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "low"
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
+agent = "warp-flow-warp-notes-rust-implement-391653"
 per_task = true
 push = false
 
@@ -57,7 +69,7 @@ when = "gate_failed"
 max = 1
 
 [[step]]
-id = "format"
+id = "fmt"
 kind = "gate"
 enabled = true
 command = 'export PATH="$HOME/.cargo/bin:$PATH"; cargo fmt --all --check'
@@ -73,13 +85,13 @@ when = "gate_failed"
 max = 1
 
 [[step]]
-id = "lint"
+id = "clippy"
 kind = "gate"
 enabled = true
 command = 'export PATH="$HOME/.cargo/bin:$PATH"; cargo clippy --locked --all-targets -- -D warnings'
 cwd = "."
 timeout_secs = 1800
-depends_on = ["format"]
+depends_on = ["fmt"]
 per_task = true
 push = false
 
@@ -95,7 +107,7 @@ enabled = true
 command = 'export PATH="$HOME/.cargo/bin:$PATH"; cargo test --locked'
 cwd = "."
 timeout_secs = 1800
-depends_on = ["lint"]
+depends_on = ["clippy"]
 per_task = true
 push = false
 
@@ -109,10 +121,16 @@ id = "review"
 kind = "harness"
 enabled = true
 skill = "review"
+skills = [
+    "code-review-and-quality",
+    "rust-review",
+    "rust-best-practices",
+    "rust",
+]
 harness = "opencode-v2"
-model = "opencode-go/kimi-k3.2-flash"
-effort = "medium"
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+agent = "warp-flow-warp-notes-rust-implement-391653"
 depends_on = ["test"]
 produces = "review.md"
 per_task = true
@@ -148,10 +166,15 @@ id = "resolve-conflict"
 kind = "harness"
 enabled = true
 skill = "merge-conflict"
+skills = [
+    "git-workflow-and-versioning",
+    "rust",
+    "rust-best-practices",
+]
 harness = "opencode-v2"
-model = "opencode-go/kimi-k3.2-flash"
-effort = "low"
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+agent = "warp-flow-warp-notes-rust-implement-391653"
 depends_on = ["merge"]
 per_task = true
 push = false
@@ -161,10 +184,15 @@ id = "fix-gates"
 kind = "harness"
 enabled = true
 skill = "fix-gates"
+skills = [
+    "debugging-and-error-recovery",
+    "rust",
+    "rust-best-practices",
+]
 harness = "opencode-v2"
-model = "opencode-go/kimi-k3.2-flash"
-effort = "low"
-agent = "warp-flow-warp-notes-feature-flow-9261ac"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+agent = "warp-flow-warp-notes-rust-implement-391653"
 depends_on = ["merge"]
 per_task = true
 push = false
