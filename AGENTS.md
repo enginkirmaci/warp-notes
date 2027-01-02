@@ -248,6 +248,12 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   editor revision or selection change, or a modal card/command palette drops
   the menu, and a non-image right press clears any stale menu before the kit
   menu opens.
+- **An image file in the tree is an asset row, never a note.**
+  `notes_store::is_asset_path` (the formats the image clipboard can copy) is the
+  one rule. Assets sort after notes by name, never count as notes, hide under a
+  tag filter, and take no rename, duplicate or trash key. A click opens
+  `src/ui/notes/asset_preview.rs`, which decodes the file before the card draws
+  and moves no note, tab or history.
 - **A modal card owns the keyboard; a popover menu does not.** While a card is
   open the root handler returns before any global chord, and Escape closes
   only the top card. Toasts paint above a card's scrim but stay below a
@@ -306,7 +312,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
   hand and never touches the disk. The pinned scope keeps pin order and is
   not sorted.
 - **The page is one file per surface.** `src/ui/notes.rs` is the module root
-  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,ai,image_menu,link_completion,slash_menu,tabs,dialogs,`
+  (struct, `new`, `Render`); `src/ui/notes/{tree,editor,palette,commands,ai,asset_preview,image_menu,link_completion,slash_menu,tabs,dialogs,`
   `trash,recovery,templates,store,util,probe,notices}.rs` own their surfaces,
   and `src/ui/notes/titlebar/` is a directory module of its own
   (`bar,search,rail,tabs,body,toasts,types,util`). Child modules see the

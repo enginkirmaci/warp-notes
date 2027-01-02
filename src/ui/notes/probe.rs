@@ -344,6 +344,52 @@ impl NotesPage {
             .collect()
     }
 
+    /// The visible rows with their kind ("folder", "note" or "asset"), in
+    /// draw order — for the asset probes that check ordering and exclusion.
+    #[doc(hidden)]
+    pub fn drawn_row_kinds_for_probe(&self) -> Vec<(PathBuf, &'static str)> {
+        let mut rows = Vec::new();
+        let tree = self.drawn_tree();
+        self.visible_tree_rows(&tree, 0, &mut rows);
+        rows.into_iter()
+            .map(|(item, _)| {
+                let kind = if item.is_folder {
+                    "folder"
+                } else if item.is_asset {
+                    "asset"
+                } else {
+                    "note"
+                };
+                (item.full_path.clone(), kind)
+            })
+            .collect()
+    }
+
+    /// The asset path the preview card is showing, if any.
+    #[doc(hidden)]
+    pub fn asset_preview_path_for_probe(&self) -> Option<PathBuf> {
+        self.asset_preview
+            .as_ref()
+            .map(|preview| preview.path.clone())
+    }
+
+    /// The pinned rows the drawn list actually shows, in pin order — a pin
+    /// whose note is not in `note_membership` (an asset, a deleted note, a
+    /// hidden filter) has no row.
+    #[doc(hidden)]
+    pub fn pinned_rows_for_probe(&self) -> Vec<PathBuf> {
+        self.pinned_rows()
+    }
+
+    /// The preview card's in-card error message, when the file could not be
+    /// read or decoded.
+    #[doc(hidden)]
+    pub fn asset_preview_error_for_probe(&self) -> Option<String> {
+        self.asset_preview
+            .as_ref()
+            .and_then(|preview| preview.error.clone())
+    }
+
     /// The chip row's focus handle: the probe asks the window whether the
     /// keys really went there, which is the same question the row's own
     /// emphasis asks at draw time.

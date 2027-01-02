@@ -238,6 +238,8 @@ impl NotesPage {
             }
             self.remember_expanded();
             cx.notify();
+        } else if notes_core::is_asset_path(&path) {
+            self.open_asset_preview(path, window, cx);
         } else {
             self.open_note(path, window, cx);
         }
@@ -1096,7 +1098,9 @@ impl NotesPage {
             return;
         }
         if event.keystroke.modifiers.control && key == "d" {
-            if let Some(path) = self.cursor_in_scope() {
+            if let Some(path) = self.cursor_in_scope()
+                && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+            {
                 self.duplicate_path(path, window, cx);
             }
             cx.stop_propagation();
@@ -1104,12 +1108,16 @@ impl NotesPage {
         }
         match key {
             "f2" => {
-                if let Some(path) = self.cursor_in_scope() {
+                if let Some(path) = self.cursor_in_scope()
+                    && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+                {
                     self.start_prompt(PromptKind::Rename, path, window, cx);
                 }
             }
             "delete" | "backspace" => {
-                if let Some(path) = self.cursor_in_scope() {
+                if let Some(path) = self.cursor_in_scope()
+                    && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+                {
                     self.trash_path(path, window, cx);
                 }
             }
@@ -1360,7 +1368,9 @@ impl NotesPage {
             return;
         }
         if event.keystroke.modifiers.control && key == "d" {
-            if let Some(path) = self.cursor_in_scope() {
+            if let Some(path) = self.cursor_in_scope()
+                && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+            {
                 self.duplicate_path(path, window, cx);
             }
             cx.stop_propagation();
@@ -1391,12 +1401,16 @@ impl NotesPage {
             "right" => self.expand_or_child(cx),
             "enter" => self.activate_tree_cursor(window, cx),
             "f2" => {
-                if let Some(path) = self.cursor_in_scope() {
+                if let Some(path) = self.cursor_in_scope()
+                    && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+                {
                     self.start_prompt(PromptKind::Rename, path, window, cx);
                 }
             }
             "delete" | "backspace" => {
-                if let Some(path) = self.cursor_in_scope() {
+                if let Some(path) = self.cursor_in_scope()
+                    && !self.tree_item_for(&path).is_some_and(|item| item.is_asset)
+                {
                     self.trash_path(path, window, cx);
                 }
             }
@@ -1457,6 +1471,8 @@ impl NotesPage {
     ) -> gpui::AnyElement {
         if item.is_folder {
             self.render_folder_band(item, depth, index, cx)
+        } else if item.is_asset {
+            self.render_asset_row(item, depth, index, cx)
         } else {
             self.render_note_row(item, depth, index, editor_text, cx)
         }
@@ -1587,6 +1603,85 @@ impl NotesPage {
                     .to_string(),
                 actions,
             ))
+            .into_any_element()
+    }
+
+    /// An asset's row: a read-only image file, so no open-note marker, pin or
+    /// drag. Clicking opens the preview card instead of the editor.
+    pub(super) fn render_asset_row(
+        &mut self,
+        item: &notes_core::NotesTreeItem,
+        depth: usize,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let cursor = self.tree_cursor.as_ref() == Some(&item.full_path);
+        let age = age_label(item.modified);
+        let id = gpui::ElementId::NamedInteger(
+            SharedString::from(format!("note-item-{}-{}", depth, item.name)),
+            index as u64,
+        );
+        let selector_name = item.name.clone();
+        let name_selector = format!("note-name-{}", item.name);
+        let actions = self.row_actions(item, index, cx);
+        div()
+            .id(id)
+            .debug_selector(move || format!("note-item-{}", selector_name))
+            .group("notes-row")
+            .a11y_tree_item(item.name.clone(), None)
+            .relative()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(theme::TREE_ICON_GAP))
+            .w_full()
+            .h(px(theme::scaled(TREE_ROW_HEIGHT)))
+            .pl(Self::tree_row_inset(depth))
+            .pr_3()
+            .hover(|s| s.bg(theme::panel()))
+            .when(cursor && self.list_focused(), |d| d.bg(theme::raised()))
+            .when(cursor && self.list_focused(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(0.))
+                        .debug_selector(|| "note-cursor-emphasis".into()),
+                )
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let path = item.full_path.clone();
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.open_row_menu(path.clone(), false, event.position, cx);
+                    cx.stop_propagation();
+                })
+            })
+            .on_click({
+                let item = item.clone();
+                cx.listener(move |this, _, window, cx| {
+                    this.tree_cursor = Some(item.full_path.clone());
+                    this.open_asset_preview(item.full_path.clone(), window, cx);
+                    cx.notify();
+                })
+            })
+            .child(icon(
+                "icons/icon-note.svg",
+                px(theme::icon_tiny()),
+                theme::text_faint(),
+            ))
+            .child(
+                div()
+                    .debug_selector(move || name_selector.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_dim())
+                    .child(item.name.clone()),
+            )
+            .child(Self::row_trailer(age, actions))
             .into_any_element()
     }
 
@@ -1770,10 +1865,15 @@ impl NotesPage {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let action_selector = format!("note-actions-{}", item.name);
+        let action_label = if item.is_asset {
+            "Asset actions"
+        } else {
+            "Note actions"
+        };
         div()
             .id(("note-actions", index as u64))
             .debug_selector(move || action_selector.clone())
-            .a11y_button("Note actions")
+            .a11y_button(action_label)
             .cursor_pointer()
             .flex_shrink_0()
             .size(px(24.))

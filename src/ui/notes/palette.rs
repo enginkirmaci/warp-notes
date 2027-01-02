@@ -116,7 +116,7 @@ pub(super) fn collect_palette_items(
     for item in items {
         if item.is_folder {
             collect_palette_items(&item.children, store_root, out);
-        } else {
+        } else if !item.is_asset {
             out.push(PaletteItem {
                 path: item.full_path.clone(),
                 title: item

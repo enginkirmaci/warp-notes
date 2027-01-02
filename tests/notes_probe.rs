@@ -829,6 +829,21 @@ const PNG_BYTES: &[u8] = &[
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
+/// A valid 80x60 RGBA PNG so a preview card's first frame has a real height
+/// to show rather than the strip a pre-decode layout would reserve.
+const PREVIEW_PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x3c, 0x08, 0x06, 0x00, 0x00, 0x00, 0xf1, 0x27, 0x3d,
+    0x8c, 0x00, 0x00, 0x00, 0x67, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0xed, 0xd0, 0x31, 0x01, 0x00,
+    0x00, 0x04, 0x00, 0x30, 0x99, 0x64, 0x12, 0x56, 0x2b, 0x3a, 0x38, 0x5c, 0x3b, 0x56, 0x60, 0xd1,
+    0x95, 0xc3, 0x5d, 0x48, 0x10, 0x28, 0x50, 0xa0, 0x40, 0x04, 0x0a, 0x14, 0x28, 0x10, 0x81, 0x02,
+    0x05, 0x0a, 0x44, 0xa0, 0x40, 0x81, 0x02, 0x11, 0x28, 0x50, 0xa0, 0x40, 0x04, 0x0a, 0x14, 0x28,
+    0x10, 0x81, 0x02, 0x05, 0x0a, 0x44, 0xa0, 0x40, 0x81, 0x02, 0x11, 0x28, 0x50, 0xa0, 0x40, 0x04,
+    0x0a, 0x14, 0x28, 0x10, 0x81, 0x02, 0x05, 0x0a, 0x14, 0x28, 0x42, 0xa0, 0x40, 0x81, 0x02, 0x11,
+    0x28, 0x50, 0xa0, 0x40, 0x04, 0x0a, 0x14, 0x28, 0x10, 0x81, 0x5f, 0x16, 0xbe, 0x2f, 0x52, 0x55,
+    0xa6, 0x8f, 0x25, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 struct PasteProbe {
     cx: &'static mut VisualTestContext,
     page: gpui::Entity<NotesPage>,
@@ -14875,5 +14890,771 @@ fn renaming_an_open_tab_updates_the_saved_tab_strip(cx: &mut TestAppContext) {
         page2.read_with(cx, |page, _| page.open_note_path()),
         Some(renamed)
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---- asset rows and preview -----------------------------------------------
+
+/// An expanded assets folder's visible rows from the probe: path names and
+/// kinds in draw order.
+fn visible_kinds(
+    cx: &mut VisualTestContext,
+    page: &gpui::Entity<NotesPage>,
+) -> Vec<(String, &'static str)> {
+    page.read_with(cx, |page, _| {
+        page.drawn_row_kinds_for_probe()
+            .into_iter()
+            .map(|(path, kind)| {
+                (
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    kind,
+                )
+            })
+            .collect()
+    })
+}
+
+/// A seeded repo-scoped window with `assets/shot.png`, `assets/pic.jpg`, a
+/// nested note, a markdown note inside assets, an asset-only folder and
+/// unsupported files.
+fn asset_store(prefix: &str) -> (PathBuf, PathBuf) {
+    let home = temp_home(prefix);
+    let alpha = home.join("notes/projects/alpha");
+    let assets = alpha.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("shot.png"), PNG_BYTES).unwrap();
+    std::fs::write(assets.join("pic.jpg"), b"\xff\xd8\xff\xe0not-really-a-jpeg").unwrap();
+    std::fs::write(assets.join("inner.md"), "# Inner\n\n#tag\n").unwrap();
+    std::fs::write(assets.join("skip.txt"), "ignored").unwrap();
+    let only_assets = alpha.join("only-assets");
+    std::fs::create_dir_all(&only_assets).unwrap();
+    std::fs::write(only_assets.join("diagram.png"), PNG_BYTES).unwrap();
+    std::fs::write(alpha.join("README"), "ignored").unwrap();
+    std::fs::create_dir_all(alpha.join("sub")).unwrap();
+    std::fs::write(alpha.join("sub/child.md"), "# Child\n").unwrap();
+    (home, alpha)
+}
+
+#[gpui::test]
+fn assets_are_listed_without_becoming_notes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (home, alpha) = asset_store("warpnotes-probe-assets-list");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    // expand the assets folder; its children draw notes first, assets last
+    click(cx, "note-item-assets");
+    draw(cx);
+    // expand the asset-only folder so its asset row is drawn before filtering
+    click(cx, "note-item-only-assets");
+    draw(cx);
+    assert!(
+        bounds(cx, "note-item-diagram.png").is_some(),
+        "the asset-only folder shows its asset row"
+    );
+    assert!(
+        bounds(cx, "note-item-shot.png").is_some(),
+        "asset row draws"
+    );
+    assert!(
+        bounds(cx, "note-item-pic.jpg").is_some(),
+        "jpg asset row draws"
+    );
+    assert!(
+        bounds(cx, "note-item-inner.md").is_some(),
+        "nested note draws"
+    );
+    assert!(
+        bounds(cx, "note-item-skip.txt").is_none(),
+        "unsupported files stay out of the tree"
+    );
+    let kinds = visible_kinds(cx, &page);
+    let position = |name: &str| {
+        kinds
+            .iter()
+            .position(|(candidate, _)| candidate == name)
+            .unwrap_or_else(|| panic!("{name} is not in the visible rows: {kinds:?}"))
+    };
+    assert_eq!(
+        kinds[position("inner.md")].1,
+        "note",
+        "the markdown note inside assets is a note"
+    );
+    assert_eq!(kinds[position("pic.jpg")].1, "asset");
+    assert_eq!(kinds[position("shot.png")].1, "asset");
+    assert!(
+        position("inner.md") < position("pic.jpg") && position("pic.jpg") < position("shot.png"),
+        "notes lead and assets follow in name order: {kinds:?}"
+    );
+
+    // the folder band counts every non-folder entry; the head counts notes only
+    assert_eq!(
+        page.read_with(cx, |page, _| page.band_count_for_probe("assets")),
+        Some(3),
+        "assets folder band counts inner.md + pic.jpg + shot.png"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.band_count_for_probe("sub")),
+        Some(1)
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.list_summary_for_probe()),
+        "5 notes · 0 pinned",
+        "seed notes (3) + child.md + inner.md, assets excluded"
+    );
+
+    // note-only surfaces never see the assets
+    let shot = alpha.join("assets/shot.png");
+    let pic = alpha.join("assets/pic.jpg");
+    let (paths, membership) = page.read_with(cx, |page, _| {
+        (
+            page.note_paths_for_probe(),
+            page.note_membership_for_probe(),
+        )
+    });
+    assert!(
+        !paths.contains(&shot) && !paths.contains(&pic),
+        "asset paths are not note paths: {paths:?}"
+    );
+    assert!(
+        !membership.contains(&shot) && !membership.contains(&pic),
+        "asset paths are not note membership"
+    );
+    assert!(
+        membership.contains(&alpha.join("assets/inner.md")),
+        "the note inside assets stays a note"
+    );
+
+    // pinning an asset path directly still leaves it out of the pinned rows
+    page.update(cx, |page, cx| {
+        page.set_pinned_for_probe(vec!["projects/alpha/assets/shot.png".to_string()]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        page.read_with(cx, |page, _| page.pinned_rows_for_probe())
+            .is_empty(),
+        "an asset is never a pinned row"
+    );
+    page.update(cx, |page, cx| {
+        page.set_pinned_for_probe(Vec::new());
+        cx.notify();
+    });
+
+    // quick open lists notes only
+    cx.simulate_keystrokes("ctrl-p");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let palette = page.read_with(cx, |page, cx| page.palette_rows_for_probe(cx));
+    assert!(
+        !palette.contains(&shot) && !palette.contains(&pic),
+        "quick open never lists assets: {palette:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // clicking an asset row opens the preview but leaves the open note/tabs alone
+    click(cx, "note-item-note.md");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let open_before = page.read_with(cx, |page, _| page.open_note_path());
+    let tabs_before = page.read_with(cx, |page, _| page.tab_paths_for_probe());
+    assert!(open_before.is_some(), "the note row opened a note");
+    click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(
+        page.read_with(cx, |page, _| page.asset_preview_path_for_probe()),
+        Some(shot.clone()),
+        "clicking the asset opens its preview"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        open_before,
+        "opening the preview leaves the open note where it was"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tab_paths_for_probe()),
+        tabs_before,
+        "opening the preview does not add or switch a tab"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        page.read_with(cx, |page, _| page.asset_preview_path_for_probe())
+            .is_none(),
+        "Escape closes the preview"
+    );
+
+    // a tag filter hides every asset and prunes an asset-only folder
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-tag-chip-tag").is_some(),
+        "the tagged note's tag chip draws"
+    );
+    click(cx, "notes-tag-chip-tag");
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tag_filter_for_probe()),
+        Some("tag".to_string())
+    );
+    for hidden in [
+        "note-item-shot.png",
+        "note-item-pic.jpg",
+        "note-item-diagram.png",
+        "note-item-only-assets",
+    ] {
+        assert!(
+            bounds(cx, hidden).is_none(),
+            "the tag filter hides {hidden}"
+        );
+    }
+    assert!(
+        bounds(cx, "note-item-inner.md").is_some(),
+        "the tagged note stays under its chip"
+    );
+    click(cx, "notes-tag-chip-all");
+    draw(cx);
+    assert!(
+        bounds(cx, "note-item-shot.png").is_some(),
+        "clearing the tag filter brings the asset rows back"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn asset_preview_copies_and_closes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (home, alpha) = asset_store("warpnotes-probe-asset-preview");
+    let corrupt = alpha.join("assets/bad.png");
+    std::fs::write(&corrupt, b"not a png at all").unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+
+    let shot = alpha.join("assets/shot.png");
+    click(cx, "note-item-assets");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "note-item-bad.png").is_some(),
+        "the corrupt png row is still listed by extension"
+    );
+
+    // click opens the card with the filename, relative path and preview image
+    click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.asset_preview_path_for_probe()),
+        Some(shot.clone())
+    );
+    assert!(
+        bounds(cx, "asset-preview").is_some(),
+        "the preview card draws"
+    );
+    assert!(bounds(cx, "asset-preview-name").is_some(), "filename draws");
+    assert!(
+        bounds(cx, "asset-preview-path").is_some(),
+        "relative path draws"
+    );
+    assert!(
+        bounds(cx, "asset-preview-image").is_some(),
+        "the read-only image preview draws"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        None,
+        "the preview never opens a note"
+    );
+
+    // a modal card owns the screen: a global chord does nothing behind it
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "note-create-form").is_none(),
+        "Ctrl+N does not run behind the preview card"
+    );
+
+    // Copy image writes the file's bytes and inferred format
+    click(cx, "asset-preview-copy-image");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy image writes the clipboard");
+    assert_eq!(item.entries.len(), 1, "one image entry: {item:?}");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.bytes, PNG_BYTES, "the source file's own bytes");
+            assert_eq!(image.format, gpui::ImageFormat::Png);
+        }
+        other => panic!("expected an image entry, got {other:?}"),
+    }
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("copied image")
+    );
+    assert!(
+        bounds(cx, "asset-preview").is_some(),
+        "a copy keeps the card open"
+    );
+
+    // Copy as Markdown uses the store-relative slash path
+    click(cx, "asset-preview-copy-markdown");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as Markdown writes the clipboard");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::String(text) => {
+            assert_eq!(
+                text.text.to_string(),
+                "![shot](projects/alpha/assets/shot.png)"
+            );
+        }
+        other => panic!("expected a string entry, got {other:?}"),
+    }
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("copied as Markdown")
+    );
+    assert!(bounds(cx, "asset-preview").is_some());
+
+    // Copy path reuses the store-relative path copy
+    click(cx, "asset-preview-copy-path");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy path writes the clipboard");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::String(text) => {
+            assert_eq!(text.text.to_string(), "projects/alpha/assets/shot.png");
+        }
+        other => panic!("expected a string entry, got {other:?}"),
+    }
+    assert_eq!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .as_deref(),
+        Some("copied projects/alpha/assets/shot.png")
+    );
+
+    // Escape closes and restores the list focus; Enter on the cursor reopens it
+    let tree_focus = page.read_with(cx, |page, _| page.tree_focus_handle());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview").is_none(),
+        "Escape closes the card"
+    );
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "Escape restores list focus"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(shot.clone()),
+        "the asset row stays the tree cursor"
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview").is_some(),
+        "Enter on the asset cursor opens the preview"
+    );
+
+    // the Close button closes and restores focus
+    click(cx, "asset-preview-close");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview").is_none(),
+        "Close closes the card"
+    );
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "Close restores list focus"
+    );
+
+    // a scrim click closes too
+    click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_click(Point::new(px(20.), px(20.)), Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview").is_none(),
+        "a scrim click closes the card"
+    );
+    assert!(
+        cx.update(|window, _| tree_focus.is_focused(window)),
+        "the scrim close restores list focus"
+    );
+
+    // a removed file still opens a card, with an explanatory message
+    std::fs::remove_file(&shot).unwrap();
+    click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview").is_some(),
+        "the missing file's card still draws"
+    );
+    assert!(
+        bounds(cx, "asset-preview-error").is_some(),
+        "the card explains the read failure"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.asset_preview_error_for_probe())
+            .is_some(),
+        "the probe reports the preview error"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .is_some(),
+        "a missing file raises an error toast"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        None,
+        "the failed preview still never opens a note"
+    );
+
+    // a failing Copy image toasts an error and keeps the card open
+    click(cx, "asset-preview-copy-image");
+    cx.run_until_parked();
+    draw(cx);
+    let copy_error = page.read_with(cx, |page, _| page.notice_text_for_probe());
+    assert!(
+        copy_error
+            .as_deref()
+            .is_some_and(|text| text.contains("image copy failed")),
+        "a failed image copy raises an error toast: {copy_error:?}"
+    );
+    assert!(
+        bounds(cx, "asset-preview").is_some(),
+        "a failed copy keeps the card open"
+    );
+    assert!(
+        bounds(cx, "asset-preview-error").is_some(),
+        "a failed copy leaves the preview message in place"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+
+    // corrupt bytes explain themselves rather than panicking
+    click(cx, "note-item-bad.png");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview-error").is_some(),
+        "corrupt bytes show an in-card message"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.asset_preview_error_for_probe())
+            .as_deref()
+            .is_some_and(|message| message.contains("decode")),
+        "the message names the decode failure"
+    );
+    assert_eq!(page.read_with(cx, |page, _| page.open_note_path()), None);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+
+    // a corrupt non-PNG asset (seeded invalid JPEG) also fails the decode check
+    click(cx, "note-item-pic.jpg");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "asset-preview-error").is_some(),
+        "a corrupt JPEG shows an in-card message"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.asset_preview_error_for_probe())
+            .as_deref()
+            .is_some_and(|message| message.contains("decode")),
+        "a corrupt JPEG reports a decode failure"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.notice_text_for_probe())
+            .is_some(),
+        "a corrupt JPEG raises an error toast"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.open_note_path()),
+        None,
+        "a corrupt JPEG still never opens a note"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn asset_preview_shows_full_image_on_first_open_and_encodes_markdown_names(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let home = temp_home("warpnotes-probe-asset-preview-first-open");
+    let alpha = home.join("notes/projects/alpha");
+    let assets = alpha.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let parens = assets.join("Screenshot (1) #2.png");
+    std::fs::write(&parens, PREVIEW_PNG_BYTES).unwrap();
+    let logo = assets.join("logo.svg");
+    std::fs::write(
+        &logo,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#d2691e"/></svg>"##,
+    )
+    .unwrap();
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    click(cx, "note-item-assets");
+
+    // A filename with parentheses and a hash still draws as an image on the
+    // very first frame the card is open, at its full 60px height.
+    click_str(cx, "note-item-Screenshot (1) #2.png");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.asset_preview_path_for_probe()),
+        Some(parens.clone()),
+        "the parenthesised asset opens its preview"
+    );
+    let preview_error = page.read_with(cx, |page, _| page.asset_preview_error_for_probe());
+    assert!(
+        preview_error.is_none() && bounds(cx, "asset-preview-error").is_none(),
+        "the parenthesised asset is not a preview error: {preview_error:?}"
+    );
+    let first_open =
+        bounds(cx, "asset-preview-image").expect("the preview image draws on first open");
+    assert!(
+        first_open.size.height >= px(40.),
+        "the first open shows the full 60px preview, not a pre-decode strip: {first_open:?}"
+    );
+    click(cx, "asset-preview-copy-markdown");
+    let item = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .expect("Copy as Markdown writes the clipboard");
+    match &item.entries[0] {
+        gpui::ClipboardEntry::String(text) => {
+            assert_eq!(
+                text.text.to_string(),
+                "![Screenshot (1) #2](projects/alpha/assets/Screenshot%20%281%29%20%232.png)",
+                "the Markdown destination encodes spaces, parentheses and hash"
+            );
+        }
+        other => panic!("expected a string entry, got {other:?}"),
+    }
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    // An SVG preview's height is known on the first open too.
+    click_str(cx, "note-item-logo.svg");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.asset_preview_path_for_probe()),
+        Some(logo),
+        "the SVG asset opens its preview"
+    );
+    let svg_open = bounds(cx, "asset-preview-image").expect("the SVG preview image draws");
+    assert!(
+        svg_open.size.height >= px(60.),
+        "the SVG's full 80px height shows on first open, not a strip: {svg_open:?}"
+    );
+    assert!(bounds(cx, "asset-preview-error").is_none());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui::test]
+fn asset_rows_offer_only_asset_verbs(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (home, alpha) = asset_store("warpnotes-probe-asset-verbs");
+    let shot = alpha.join("assets/shot.png");
+    let (handle, page) = open_page(
+        cx,
+        Launch {
+            store_root: Some(home.join("notes")),
+            repo_scope: Some("alpha".into()),
+            open_note: None,
+            whole_store: false,
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let draw = |cx: &mut VisualTestContext| {
+        for _ in 0..2 {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            cx.run_until_parked();
+        }
+    };
+    draw(cx);
+    click(cx, "note-item-assets");
+    cx.run_until_parked();
+    draw(cx);
+
+    // right-click opens the asset menu with only the asset verbs
+    right_click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(bounds(cx, "notes-row-menu").is_some(), "the row menu opens");
+    for present in [
+        "notes-menu-open",
+        "notes-menu-copy-image",
+        "notes-menu-copy-markdown",
+        "notes-menu-copy-path",
+        "notes-menu-open-folder",
+    ] {
+        assert!(
+            bounds(cx, present).is_some(),
+            "the asset menu offers {present}"
+        );
+    }
+    for absent in [
+        "notes-menu-open-tab",
+        "notes-menu-rename",
+        "notes-menu-duplicate",
+        "notes-menu-move",
+        "notes-menu-new-note",
+        "notes-menu-new-from-template",
+        "notes-menu-todays-note",
+        "notes-menu-new-folder",
+        "notes-menu-pin",
+        "notes-menu-trash",
+        "notes-menu-trash-dialog",
+    ] {
+        assert!(
+            bounds(cx, absent).is_none(),
+            "the asset menu omits note-only verb {absent}"
+        );
+    }
+    cx.simulate_click(Point::new(px(900.), px(600.)), Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    assert!(bounds(cx, "notes-row-menu").is_none());
+
+    // click the asset so the cursor is on its row, then Escape back to the list
+    click(cx, "note-item-shot.png");
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.tree_cursor_for_probe()),
+        Some(shot.clone()),
+        "the asset row is the cursor"
+    );
+
+    // Shift+F10 opens the same asset menu on the asset cursor
+    cx.simulate_keystrokes("shift-f10");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        bounds(cx, "notes-row-menu").is_some(),
+        "Shift+F10 opens the asset row menu"
+    );
+    assert!(bounds(cx, "notes-menu-copy-image").is_some());
+    assert!(bounds(cx, "notes-menu-rename").is_none());
+    cx.simulate_click(Point::new(px(900.), px(600.)), Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+
+    // F2, Delete/Backspace and Ctrl+D are no-ops on an asset cursor
+    let asset_entries = || {
+        let mut names: Vec<String> = std::fs::read_dir(alpha.join("assets"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries_before = asset_entries();
+    for key in ["f2", "delete", "backspace", "ctrl-d"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            bounds(cx, "notes-prompt-card").is_none(),
+            "{key} does not open the rename prompt over an asset"
+        );
+        assert!(shot.is_file(), "{key} leaves the asset file on disk");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.open_note_path()),
+            None,
+            "{key} does not open a note"
+        );
+        assert_eq!(
+            asset_entries(),
+            entries_before,
+            "{key} leaves the assets folder listing unchanged"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&home);
 }

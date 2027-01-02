@@ -40,7 +40,7 @@ pub(super) fn collect_note_paths(items: &[Arc<notes_core::NotesTreeItem>], out: 
     for item in items {
         if item.is_folder {
             collect_note_paths(&item.children, out);
-        } else {
+        } else if !item.is_asset {
             out.push(item.full_path.clone());
         }
     }
@@ -55,15 +55,16 @@ pub(super) fn collect_note_items(
     for item in items {
         if item.is_folder {
             collect_note_items(&item.children, out);
-        } else {
+        } else if !item.is_asset {
             out.insert(item.full_path.clone(), item.clone());
         }
     }
 }
 
-/// Every folder's note count, at any depth, in one pass. The band that prints
-/// it is drawn per frame and the recursive count it used to run is the length
-/// of the folder — a 2000-note tree paid that per visible band.
+/// Every folder's entry count (notes and assets), at any depth, in one pass.
+/// The band that prints it is drawn per frame and the recursive count it used
+/// to run is the length of the folder — a 2000-note tree paid that per visible
+/// band.
 pub(super) fn collect_folder_counts(
     items: &[Arc<notes_core::NotesTreeItem>],
     out: &mut HashMap<PathBuf, usize>,
@@ -79,6 +80,23 @@ pub(super) fn collect_folder_counts(
         }
     }
     total
+}
+
+/// How many notes a tree holds: assets are not notes and do not move the head
+/// summary's count.
+pub(super) fn count_notes(items: &[Arc<notes_core::NotesTreeItem>]) -> usize {
+    items
+        .iter()
+        .map(|item| {
+            if item.is_folder {
+                count_notes(&item.children)
+            } else if item.is_asset {
+                0
+            } else {
+                1
+            }
+        })
+        .sum()
 }
 
 /// Whether a poll should do anything for this window's visibility state.
@@ -111,6 +129,7 @@ pub(super) fn same_tree(
         left.name == right.name
             && left.full_path == right.full_path
             && left.is_folder == right.is_folder
+            && left.is_asset == right.is_asset
             && left.modified == right.modified
             && same_tree(&left.children, &right.children)
     })
@@ -193,6 +212,8 @@ pub(super) fn find_note(items: &[Arc<notes_core::NotesTreeItem>], file: &str) ->
     items.iter().find_map(|item| {
         if item.is_folder {
             find_note(&item.children, file)
+        } else if item.is_asset {
+            None
         } else {
             item.name
                 .eq_ignore_ascii_case(file)

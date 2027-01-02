@@ -32,6 +32,7 @@ pub(super) struct PromptState {
 pub(super) struct RowMenu {
     pub(super) path: PathBuf,
     pub(super) is_folder: bool,
+    pub(super) is_asset: bool,
     pub(super) x: f32,
     pub(super) y: f32,
 }
@@ -170,9 +171,11 @@ impl NotesPage {
         at: gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let is_asset = !is_folder && notes_core::is_asset_path(&path);
         self.row_menu = Some(RowMenu {
             path,
             is_folder,
+            is_asset,
             x: at.x.as_f32(),
             y: at.y.as_f32(),
         });
@@ -309,6 +312,9 @@ impl NotesPage {
         cx: &mut Context<Self>,
         menu: RowMenu,
     ) -> gpui::AnyElement {
+        if menu.is_asset {
+            return self.render_asset_row_menu(cx, menu);
+        }
         // anchored measures the card and snaps it inside the window, so a
         // menu opened near the bottom edge moves up instead of running past it
         let at = point(px(menu.x), px(menu.y));
@@ -548,6 +554,114 @@ impl NotesPage {
                     move |this, _, window, cx| {
                         this.row_menu = None;
                         this.trash_path(path.clone(), window, cx);
+                    }
+                }),
+            ));
+        div()
+            .id("notes-row-menu-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.row_menu = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.row_menu = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                anchored()
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(at)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    /// An asset row's menu: only the read-only asset verbs, never a note verb.
+    /// Right-click and Shift+F10 both land here through the same `RowMenu`.
+    pub(super) fn render_asset_row_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+        menu: RowMenu,
+    ) -> gpui::AnyElement {
+        let at = point(px(menu.x), px(menu.y));
+        let path = menu.path.clone();
+        let keycaps = self.list_scope == ListScope::All;
+        let card = warpui_kit_core::controls::popover_card()
+            .id("notes-row-menu")
+            .debug_selector(|| "notes-row-menu".into())
+            .w(px(theme::MENU_WIDTH))
+            .occlude()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_item(
+                "notes-menu-open",
+                "Open",
+                keycaps.then_some("Enter"),
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, window, cx| {
+                        this.open_tree_entry(path.clone(), false, window, cx);
+                    }
+                }),
+            ))
+            .child(menu_item(
+                "notes-menu-copy-image",
+                "Copy image",
+                None,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.copy_asset_image(&path, cx);
+                    }
+                }),
+            ))
+            .child(menu_item(
+                "notes-menu-copy-markdown",
+                "Copy as Markdown",
+                None,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.copy_asset_markdown(&path, cx);
+                    }
+                }),
+            ))
+            .child(menu_item(
+                "notes-menu-copy-path",
+                "Copy path",
+                None,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.copy_entry_path(&path, cx);
+                    }
+                }),
+            ))
+            .child(menu_item(
+                "notes-menu-open-folder",
+                "Open folder",
+                None,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.open_entry_folder(&path, false, cx);
                     }
                 }),
             ));
@@ -827,7 +941,8 @@ impl NotesPage {
     /// deliberately not included: they do not take focus, and the tab strip's
     /// chords still work over a menu.
     pub(super) fn overlay_owns_screen(&self) -> bool {
-        self.prompt.is_some()
+        self.asset_preview.is_some()
+            || self.prompt.is_some()
             || self.folder_picker.is_some()
             || self.command_palette_open
             || self.palette_open
@@ -842,7 +957,9 @@ impl NotesPage {
     /// its own handler: close the topmost overlay in draw order, so one press
     /// never closes two cards or runs a page action behind them.
     pub(super) fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_license_open {
+        if self.asset_preview.is_some() {
+            self.close_asset_preview(window, cx);
+        } else if self.about_license_open {
             self.about_license_open = false;
             self.restore_focus(window, cx);
             cx.notify();

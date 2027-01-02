@@ -59,10 +59,18 @@ pub struct NotesTreeItem {
     pub name: String,
     pub full_path: PathBuf,
     pub is_folder: bool,
+    /// A supported image file the tree draws as a read-only asset row.
+    pub is_asset: bool,
     /// The file's last write, read once while the tree is walking: the list's
     /// row stamp reads this instead of stat-ing every visible row per frame.
     pub modified: Option<std::time::SystemTime>,
     pub children: Vec<Arc<NotesTreeItem>>,
+}
+
+/// Whether `path` is a supported image asset: its extension is one the image
+/// clipboard can copy.
+pub fn is_asset_path(path: &Path) -> bool {
+    crate::image_clipboard::format_for_path(path).is_some()
 }
 
 pub fn resolve_store_root(configured: &str) -> PathBuf {
@@ -117,22 +125,35 @@ pub fn sort_tree(items: &[Arc<NotesTreeItem>], sort: NoteSort) -> Vec<Arc<NotesT
                 name: item.name.clone(),
                 full_path: item.full_path.clone(),
                 is_folder: true,
+                is_asset: false,
                 modified: item.modified,
                 children: sort_tree(&item.children, sort),
             })
         })
         .collect();
-    sorted.sort_by(|left, right| match (left.is_folder, right.is_folder) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        // folders never reorder by their own stamp: a folder's mtime is its
-        // last entry change, which is not a note's "newest" and would jump a
-        // band around when a note inside it is edited
-        (true, true) => name_order(left, right),
-        (false, false) => match sort {
-            NoteSort::Name => name_order(left, right),
-            NoteSort::Modified => modified_order(left, right),
-        },
+    sorted.sort_by(|left, right| {
+        let rank = |item: &NotesTreeItem| {
+            if item.is_folder {
+                0u8
+            } else if item.is_asset {
+                2
+            } else {
+                1
+            }
+        };
+        match rank(left).cmp(&rank(right)) {
+            std::cmp::Ordering::Equal => {
+                if left.is_folder || left.is_asset {
+                    name_order(left, right)
+                } else {
+                    match sort {
+                        NoteSort::Name => name_order(left, right),
+                        NoteSort::Modified => modified_order(left, right),
+                    }
+                }
+            }
+            other => other,
+        }
     });
     sorted
 }
@@ -162,6 +183,7 @@ fn modified_order(left: &NotesTreeItem, right: &NotesTreeItem) -> std::cmp::Orde
 fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
     let mut folders = Vec::new();
     let mut notes = Vec::new();
+    let mut assets = Vec::new();
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -182,12 +204,22 @@ fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
                 name,
                 full_path: entry.path(),
                 is_folder: true,
+                is_asset: false,
                 modified: entry.metadata().ok().and_then(|meta| meta.modified().ok()),
             })),
             Ok(_) if name.to_lowercase().ends_with(".md") => notes.push(Arc::new(NotesTreeItem {
                 name,
                 full_path: entry.path(),
                 is_folder: false,
+                is_asset: false,
+                modified: entry.metadata().ok().and_then(|meta| meta.modified().ok()),
+                children: Vec::new(),
+            })),
+            Ok(_) if is_asset_path(&entry.path()) => assets.push(Arc::new(NotesTreeItem {
+                name,
+                full_path: entry.path(),
+                is_folder: false,
+                is_asset: true,
                 modified: entry.metadata().ok().and_then(|meta| meta.modified().ok()),
                 children: Vec::new(),
             })),
@@ -196,7 +228,8 @@ fn load_directory(directory: &Path) -> Vec<Arc<NotesTreeItem>> {
     }
     folders.sort_by_key(|a| a.name.to_lowercase());
     notes.sort_by_key(|a| a.name.to_lowercase());
-    folders.into_iter().chain(notes).collect()
+    assets.sort_by_key(|a| a.name.to_lowercase());
+    folders.into_iter().chain(notes).chain(assets).collect()
 }
 
 pub fn read_note(path: &Path) -> anyhow::Result<String> {
@@ -822,6 +855,7 @@ mod tests {
                 name: name.into(),
                 full_path: PathBuf::from(format!("/tree/{name}")),
                 is_folder: false,
+                is_asset: false,
                 modified: secs.map(stamp),
                 children: Vec::new(),
             })
@@ -831,6 +865,7 @@ mod tests {
                 name: name.into(),
                 full_path: PathBuf::from(format!("/tree/{name}")),
                 is_folder: true,
+                is_asset: false,
                 modified: Some(stamp(9_999)),
                 children,
             })
@@ -899,6 +934,7 @@ mod tests {
                 name: name.into(),
                 full_path: PathBuf::from(format!("/tree/{name}")),
                 is_folder: false,
+                is_asset: false,
                 modified: secs.map(|secs| {
                     std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
                 }),
@@ -913,6 +949,72 @@ mod tests {
             assert_eq!(sorted[0].name, "some.md");
             assert_eq!(sorted[1].name, "none.md");
         }
+    }
+
+    /// Supported image files become asset rows after notes; other files and
+    /// dot-directories stay ignored, and the asset order never follows the
+    /// note sort key.
+    #[test]
+    fn load_tree_lists_supported_assets_after_notes() {
+        let root = scratch("warp-notes-asset-tree");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join(".warp-notes")).unwrap();
+        std::fs::write(root.join("alpha.md"), "# Alpha\n").unwrap();
+        std::fs::write(root.join(".hidden.md"), "# Hidden\n").unwrap();
+        std::fs::write(root.join("scratch.txt"), "not a note or image\n").unwrap();
+        std::fs::write(root.join("README"), "extensionless\n").unwrap();
+        std::fs::write(root.join(".warp-notes/secret.png"), b"hidden").unwrap();
+        std::fs::write(root.join("assets/shot.png"), b"png").unwrap();
+        std::fs::write(root.join("assets/pic.jpg"), b"jpg").unwrap();
+        std::fs::write(root.join("assets/vector.SVG"), b"svg").unwrap();
+        std::fs::write(root.join("assets/notes.md"), "# Nested note\n").unwrap();
+        std::fs::write(root.join("assets/skip.txt"), "skipped").unwrap();
+        std::fs::write(root.join("assets/noext"), "skipped").unwrap();
+
+        let raw = load_tree(&root);
+        let names = |items: &[Arc<NotesTreeItem>]| -> Vec<String> {
+            items.iter().map(|item| item.name.clone()).collect()
+        };
+        let by_name = sort_tree(&raw, NoteSort::Name);
+        assert_eq!(
+            names(&by_name),
+            vec!["assets", ".hidden.md", "alpha.md"],
+            "folders first, notes next, and unsupported files ignored"
+        );
+        assert!(by_name[0].is_folder && !by_name[0].is_asset);
+        assert!(!by_name[1].is_folder && !by_name[1].is_asset);
+        let assets = &by_name[0].children;
+        assert_eq!(
+            names(assets),
+            vec!["notes.md", "pic.jpg", "shot.png", "vector.SVG"],
+            "notes lead assets; assets are case-insensitive by name"
+        );
+        assert!(
+            !assets[0].is_asset,
+            "a markdown file inside assets is a note"
+        );
+        assert!(assets[1].is_asset && assets[2].is_asset && assets[3].is_asset);
+        assert!(
+            assets.iter().all(|item| item.children.is_empty()),
+            "asset rows are leaves"
+        );
+
+        let by_modified = sort_tree(&raw, NoteSort::Modified);
+        let modified_assets = &by_modified[0].children;
+        assert_eq!(
+            names(modified_assets),
+            vec!["notes.md", "pic.jpg", "shot.png", "vector.SVG"],
+            "assets are unaffected by newest-first"
+        );
+        assert!(modified_assets[1].is_asset);
+
+        assert!(is_asset_path(Path::new("assets/shot.PNG")));
+        assert!(is_asset_path(Path::new("dcim/photo.JPEG")));
+        assert!(!is_asset_path(Path::new("assets/notes.md")));
+        assert!(!is_asset_path(Path::new("assets/skip.txt")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

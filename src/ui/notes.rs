@@ -25,6 +25,7 @@ use warpui_kit_core::{about, motion, pane_nav};
 use warpui_kit_markdown::{LiveEditorEvent, LiveEditorState};
 
 mod ai;
+mod asset_preview;
 mod commands;
 mod dialogs;
 mod editor;
@@ -489,6 +490,10 @@ pub struct NotesPage {
     /// The open preview: the note's name for the header (the file name is the
     /// id folder's business, not the user's), and the read-only document.
     recovery_preview: Option<(String, gpui::Entity<warpui_kit_markdown::LiveEditorState>)>,
+    /// The asset preview card opened from an image row, and its own focus so
+    /// Escape reaches the card. Opening it never moves the open note.
+    asset_preview: Option<asset_preview::AssetPreview>,
+    asset_preview_focus: gpui::FocusHandle,
     /// The row waiting on its second Delete. The card is the modal here, so
     /// its own toast would draw under the scrim; a confirm in the row is the
     /// surface the user can actually reach.
@@ -938,6 +943,8 @@ impl NotesPage {
             recovery_focus: cx.focus_handle(),
             recovery_preview: None,
             recovery_confirm: None,
+            asset_preview: None,
+            asset_preview_focus: cx.focus_handle(),
             trash_empty_armed: false,
             command_palette_open: false,
             ai_rewrite: ai::RewriteState::default(),
@@ -1560,6 +1567,9 @@ impl Render for NotesPage {
                     cx.notify();
                 }),
             ));
+        }
+        if self.asset_preview.is_some() {
+            root = root.child(self.render_asset_preview(cx));
         }
         // With a card up, the toast layer paints after it: an error raised
         // from a dialog that stays open must show above its scrim, and its

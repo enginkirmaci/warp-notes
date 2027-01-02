@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::util::{collect_folder_counts, collect_note_items, poll_wanted, same_tree};
+use super::util::{collect_folder_counts, collect_note_items, count_notes, poll_wanted, same_tree};
 use super::{AUTOSAVE_DELAY, NotesPage, NoticeKind, resolve_store_path};
 
 impl NotesPage {
@@ -106,7 +106,8 @@ impl NotesPage {
         cx: &mut Context<Self>,
     ) {
         let mut folder_counts = HashMap::new();
-        let note_count = collect_folder_counts(&tree, &mut folder_counts);
+        collect_folder_counts(&tree, &mut folder_counts);
+        let note_count = count_notes(&tree);
         self.tree = Arc::new(tree);
         self.folder_counts = Arc::new(folder_counts);
         self.note_count = note_count;
@@ -157,9 +158,15 @@ impl NotesPage {
                         name: item.name.clone(),
                         full_path: item.full_path.clone(),
                         is_folder: true,
+                        is_asset: false,
                         modified: item.modified,
                         children,
                     }));
+                } else if item.is_asset {
+                    // assets carry no tags, so a tag filter hides them the same
+                    // way it hides an untagged note (and with them an asset-only
+                    // folder, whose pruned children are empty)
+                    continue;
                 } else if scan.declares(&item.full_path, tag) {
                     kept.push(item.clone());
                 }
@@ -216,7 +223,8 @@ impl NotesPage {
         // file, so the scan in hand is still right
         let root = self.tree_loaded_for.clone();
         let mut folder_counts = HashMap::new();
-        let note_count = collect_folder_counts(&sorted, &mut folder_counts);
+        collect_folder_counts(&sorted, &mut folder_counts);
+        let note_count = count_notes(&sorted);
         self.tree = Arc::new(sorted);
         self.folder_counts = Arc::new(folder_counts);
         self.note_count = note_count;
@@ -391,6 +399,7 @@ impl NotesPage {
             || self.recovery_open
             || self.shortcut_open
             || self.search_results_open
+            || self.asset_preview.is_some()
         {
             return;
         }
@@ -585,6 +594,7 @@ impl NotesPage {
         self.trash_open = false;
         self.recovery_open = false;
         self.recovery_preview = None;
+        self.asset_preview = None;
         self.trash_empty_armed = false;
         self.close_shortcuts(window, cx);
         self.context_open = false;

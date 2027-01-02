@@ -11,7 +11,7 @@ pub(in crate::ui::notes) fn collect_note_names(
     for item in items {
         if item.is_folder {
             collect_note_names(&item.children, names);
-        } else {
+        } else if !item.is_asset {
             names.push(item.name.clone());
         }
     }
